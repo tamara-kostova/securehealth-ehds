@@ -4,7 +4,7 @@ Phase 4 — Output Airlock FastAPI service (port 8005).
 Researchers submit output candidates from SPEs; automated checks run immediately.
 Files that pass go to a human reviewer queue. Approved files can be downloaded.
 
-EHDS Articles 50 (output checking) and 73 (audit).
+EHDS Article 73: review of downloads (73(2)) and logs of access and activity (73(1)(e)).
 """
 
 import os
@@ -34,7 +34,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Output Airlock",
-    description="Disclosure-control gateway for SPE output candidates. EHDS Articles 50 & 73.",
+    description="Disclosure-control gateway for SPE output candidates. EHDS Article 73.",
     version="0.1.0",
     lifespan=lifespan,
 )

@@ -72,7 +72,7 @@ How many patients have condition concept 4103640?
 
 **Expected LLM reply:** *"The count for this condition is reported as `<10` to protect patient privacy."*
 
-**Narrate:** *"EHDS Article 50 requires output checking. Any count under 10 is suppressed — this is enforced at the API level, not in the LLM. The model has no tool that returns the raw number."*
+**Narrate:** *"EHDS Article 73(2) lets only non-personal data, such as anonymised statistics, leave a secure environment, and the platform applies the same rule to its public counts. Any count under 10 is suppressed — this is enforced at the API level, not in the LLM. The model has no tool that returns the raw number."*
 
 ### 1d — Follow-up: draft an application
 
@@ -196,7 +196,7 @@ print(ask_assistant("How many unique patients are in the conditions view?"))
 
 ## Scene 5 — Output Airlock (~1.5 min)
 
-**EHDS hook:** *"EHDS Articles 50 and 73 require output checking before results leave the secure environment."*
+**EHDS hook:** *"EHDS Article 73(2) requires the access body to review what is downloaded from the secure environment."*
 
 ### 5a — Block a bad submission
 
@@ -333,13 +333,13 @@ Use these as spoken callouts throughout:
 
 | Moment | Say this |
 |--------|---------|
-| Concept search suppression | *"EHDS Article 50 — output checking"* |
+| Concept search suppression | *"EHDS Article 73(2) — only anonymised statistics are released"* |
 | Prohibited-use checkbox | *"EHDS Article 54 — absolute prohibition"* |
 | Application form | *"EHDS Article 67 — application requirements"* |
 | Permit grant | *"EHDS Article 68 — permit conditions"* |
 | SPE launch | *"Article 68(3) — Secure Processing Environment"* |
 | Network isolation | *"The container cannot reach the internet — this enforces Article 68(4)"* |
-| Airlock block | *"EHDS Articles 50 and 73 — output disclosure control"* |
+| Airlock block | *"EHDS Article 73(2) — review of download requests"* |
 | Audit log | *"EHDS Article 73 — access log"* |
 
 ---

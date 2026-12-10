@@ -21,7 +21,7 @@ Researcher
     │
     ├──► Phase 1: Discovery API (:8003) ─────────────────────┐
     │        Public, read-only. Concept search, counts.      │
-    │        All counts suppressed at < 10 (EHDS Art. 50).   │
+    │        All counts suppressed at < 10 (EHDS Art. 73(2)).│
     │                                                         ▼
     ├──► Phase 5: LLM Gateway (:8006)          Phase 5 calls Phase 1 tools only.
     │        Natural-language interface to Phase 1.

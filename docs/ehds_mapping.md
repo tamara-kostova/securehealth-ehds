@@ -2,15 +2,17 @@
 
 Maps each implemented EHDS article to the exact file and line in System B.
 
+Article numbers refer to Regulation (EU) 2025/327 as adopted. Output control sits in Article 73 (secure processing environment): under Article 73(2) the health data access body reviews each download request so that only non-personal data, including anonymised statistics, leave the environment, and Article 73(1)(e) requires logs of access and activity. Small-cell suppression is not named in the Regulation; it is the disclosure control this platform uses to meet Article 73(2).
+
 ---
 
 | EHDS Article | Requirement | File | Line | Notes |
 |-------------|-------------|------|------|-------|
-| **Art. 50** | Output checking before release from SPE | `apps/output_airlock/checks.py` | 4 | `run_checks()` — chain of disclosure checks |
-| **Art. 50** | Small-cell suppression on all counts | `shared/suppression.py` | 4 | `suppress()` — canonical single implementation |
-| **Art. 50** | Small-cell suppression on all counts | `apps/discovery_api/routers/counts.py` | 9 | All count endpoints import from `shared.suppression` |
-| **Art. 50** | Human review before output release | `apps/output_airlock/main.py` | 154 | `approve()` — reviewer must approve before download |
-| **Art. 50** | Blocked output stays quarantined | `apps/output_airlock/main.py` | 96 | `submit()` — failed checks set `state="blocked"` |
+| **Art. 73(2)** | Review of what is downloaded from the SPE | `apps/output_airlock/checks.py` | 4 | `run_checks()` — chain of disclosure checks |
+| **Art. 73(2)** | Small-cell suppression on all counts (the disclosure control that keeps released statistics non-personal) | `shared/suppression.py` | 4 | `suppress()` — canonical single implementation |
+| **Art. 73(2)** | Small-cell suppression on all counts | `apps/discovery_api/routers/counts.py` | 9 | All count endpoints import from `shared.suppression` |
+| **Art. 73(2)** | Human review before output release | `apps/output_airlock/main.py` | 154 | `approve()` — reviewer must approve before download |
+| **Art. 73(2)** | Blocked output stays quarantined | `apps/output_airlock/main.py` | 96 | `submit()` — failed checks set `state="blocked"` |
 | **Art. 53** | Six permitted purposes only | `shared/models.py` | 28 | `purpose` field: `public_health`, `policy`, `statistics`, `education`, `research`, `innovation` |
 | **Art. 53** | Purpose validated at API boundary | `apps/permit_service/routers/permits.py` | 30 | `PermitCreate.purpose: Literal[...]` — invalid values rejected by FastAPI |
 | **Art. 67** | Application submission process | `apps/permit_service/routers/permits.py` | 86 | `create_permit()` — draft permit creation |
@@ -51,7 +53,7 @@ Maps each implemented EHDS article to the exact file and line in System B.
 
 Attempts to move a permit to a non-permitted state raise `IllegalTransitionError` (`apps/permit_service/state_machine.py:22`). The legal transition table is defined once in `shared/models.py:6` (`PERMIT_TRANSITIONS`) and imported by the state machine. Verified by 16 unit tests in `tests/test_state_machine.py`, including checks that illegal transitions never write an audit event.
 
-## Small-cell suppression integrity (Art. 50)
+## Small-cell suppression integrity (Art. 73(2))
 
 `suppress()` is the single implementation at `shared/suppression.py:4`. All count-returning API endpoints import from `shared.suppression`. The threshold constant `THRESHOLD = 10` lives in the same file and is also imported by the airlock checks so no threshold value is duplicated. Verified by 5 unit tests in `tests/test_suppression.py` and 5 integration tests in `tests/test_counts_endpoint.py` that exercise the live endpoint layer.
 

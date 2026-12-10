@@ -4,7 +4,7 @@ Phase 4 — Output Airlock disclosure checks.
 Each check returns (check_name, passed, reason).
 run_checks() dispatches by file extension and returns all applicable checks.
 
-EHDS Article 50: output checking before release from SPE.
+EHDS Article 73(2): review of what is downloaded from the SPE.
 """
 
 import csv
