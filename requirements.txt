@@ -2,7 +2,7 @@
 fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
 streamlit>=1.40.0
-sqlalchemy>=2.0.0
+sqlalchemy>=2.0.0,<2.1  # 2.1 maps postgresql:// to psycopg (v3); this project uses psycopg2
 pydantic>=2.9.0
 pydantic-settings>=2.6.0
 python-dotenv>=1.0.0

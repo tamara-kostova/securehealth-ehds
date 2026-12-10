@@ -3,7 +3,7 @@ FROM python:3.12-slim
 RUN pip install --no-cache-dir \
     jupyterlab==4.* \
     pandas \
-    sqlalchemy \
+    "sqlalchemy>=2.0,<2.1" \
     psycopg2-binary \
     ipykernel \
     requests
