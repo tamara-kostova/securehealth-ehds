@@ -32,7 +32,7 @@ Researcher
   ├─[3]─►  SPE Provisioner
   │          Creates permit-scoped Postgres views
   │          Launches JupyterLab container
-  │          Internal Docker network (no egress)
+  │          DB reached over an internal Docker network
   │
   │       [Researcher analyses data in SPE]
   │          │
@@ -63,13 +63,13 @@ SQLAlchemy engine and `get_db()` FastAPI dependency. Single connection pool, sin
 On permit grant, the SPE Provisioner creates a Postgres schema `permit_<id>` containing views filtered to the permit's concepts, time window, and patient subset. A dedicated user `spe_<id>` has SELECT on this schema only, with `search_path` set so queries need no schema prefix. This enforces data minimisation in the database layer — a bug in application code cannot expose out-of-scope data.
 
 ### Single-function disclosure controls
-`suppress()` in `apps/discovery_api/suppression.py` is the only implementation of small-cell suppression. All count-returning endpoints import and call it. It is never duplicated. Similarly, `run_checks()` in `apps/output_airlock/checks.py` is the only disclosure check entry point.
+`suppress()` in `shared/suppression.py` is the only implementation of small-cell suppression (`apps/discovery_api/suppression.py` only re-exports it). All count-returning endpoints import and call it. It is never duplicated. Similarly, `run_checks()` in `apps/output_airlock/checks.py` is the only disclosure check entry point.
 
 ### Tool-based LLM architecture
 The LLM Gateway uses a tool-calling loop: the LLM can only call approved functions (`search_concept`, `estimate_count`, etc.) which call Phase 1 API endpoints. The LLM has no tool that returns row-level data. Concept IDs are only valid when returned by `search_concept` — the LLM cannot fabricate them and have them execute against real data.
 
 ### Docker network isolation
-Each SPE container connects to an `--internal` Docker network. Internal networks have no default route, preventing outbound internet requests from the SPE. The Postgres container is connected to this network via an alias so the SPE can reach the database.
+Each SPE container is connected to its own `--internal` Docker network, and the Postgres container joins that network under the alias `postgres`, so database traffic never crosses a routed network. The container is also started on the default `bridge` network so that its JupyterLab port can be published on the host, which means **outbound internet is not blocked yet**. Blocking it needs either a proxy for JupyterLab with the container on the internal network only, or iptables rules (see the note in `apps/spe_provisioner/provisioner.py`).
 
 ## Postgres Schema Layout
 
@@ -78,10 +78,12 @@ postgres (port 5433)
 ├── cdm schema          — OMOP CDM tables (person, condition_occurrence, …)
 ├── permits schema      — Permit lifecycle (PermitDB)
 ├── airlock schema      — Airlock submissions (AirlockSubmissionDB)
-└── permit_<id> schema  — Per-permit views (created on grant, dropped on expiry)
-    ├── conditions      view (filtered condition_occurrence)
-    ├── drugs           view (filtered drug_exposure)
-    └── measurements    view (filtered measurement)
+├── permit_<id> schema  — Per-permit views (created on grant, dropped on expiry)
+│   ├── conditions      view (filtered condition_occurrence)
+│   ├── drugs           view (filtered drug_exposure)
+│   └── measurements    view (filtered measurement)
+├── permit_<id>_cdm     — CDM-shaped views for OHDSI tools (pseudonymized permits only)
+└── permit_<id>_results — the only schema the permit's user can write to
 ```
 
 ## LLM Provider Abstraction

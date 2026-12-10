@@ -30,7 +30,7 @@ Article numbers refer to Regulation (EU) 2025/327 as adopted. Output control sit
 | **Art. 68** | Data minimisation — dedicated DB user | `apps/spe_provisioner/projection.py` | 100 | `CREATE USER` with SELECT on permit schema only |
 | **Art. 68** | Data minimisation — CDM-shaped views for OHDSI tools | `apps/spe_provisioner/projection.py` | `cdm_statements()` | Same row filters as the simple views; integer pseudonym; birth month/day, location, provider, visit and source values NULL |
 | **Art. 68** | Writable area confined to one schema | `apps/spe_provisioner/projection.py` | `cdm_statements()` | `GRANT USAGE, CREATE` on `permit_<id>_results` only |
-| **Art. 68** | SPE isolation — no internet egress | `apps/spe_provisioner/provisioner.py` | 58 | Internal Docker network (`--internal`) |
+| **Art. 68** | SPE isolation — database reached over an internal network | `apps/spe_provisioner/provisioner.py` | 57 | Internal Docker network (`--internal`); the container is also on the default bridge, so outbound internet is not blocked yet |
 | **Art. 68** | SPE teardown on permit expiry | `apps/spe_provisioner/provisioner.py` | 116 | `teardown()` — stops container, removes network |
 | **Art. 68** | SPE teardown on permit expiry | `apps/spe_provisioner/projection.py` | 143 | `teardown_projection()` — drops schema and DB user |
 | **Art. 68** | Automatic permit expiry on valid_until | `apps/permit_service/main.py` | lifespan | Background task runs hourly via `_expiry_loop()`, calls `_expire_due()` |

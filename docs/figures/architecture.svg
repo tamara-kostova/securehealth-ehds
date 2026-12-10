@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="700" viewBox="0 0 1200 700" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#333"/>
+    </marker>
+    <marker id="ap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#6a3d9a"/>
+    </marker>
+    <style>
+      .t{font-size:16px;font-weight:bold;fill:#111}
+      .b{font-size:12.5px;fill:#222}
+      .s{font-size:11.5px;fill:#444}
+      .l{font-size:11.5px;fill:#333;font-style:italic}
+      .lp{font-size:11.5px;fill:#6a3d9a;font-style:italic}
+      .ln{stroke:#333;stroke-width:1.6;fill:none}
+      .lnp{stroke:#6a3d9a;stroke-width:1.6;fill:none}
+    </style>
+  </defs>
+  <rect width="1200" height="700" fill="#fff"/>
+
+  <!-- Researcher -->
+  <circle cx="70" cy="70" r="14" fill="none" stroke="#333" stroke-width="1.6"/>
+  <path d="M46,120 Q70,86 94,120" fill="none" stroke="#333" stroke-width="1.6"/>
+  <text x="70" y="140" class="b" text-anchor="middle">Researcher</text>
+
+  <!-- Public zone label -->
+  <text x="170" y="34" class="s" font-weight="bold">PUBLIC / AGGREGATE ONLY</text>
+
+  <!-- Discovery API -->
+  <rect x="170" y="45" width="230" height="110" rx="8" fill="#e8f0fb" stroke="#3b6db3" stroke-width="1.6"/>
+  <text x="185" y="70" class="t">Discovery API</text>
+  <text x="185" y="92" class="b">Dataset catalogue</text>
+  <text x="185" y="110" class="b">OMOP concept search</text>
+  <text x="185" y="128" class="b">Patient counts, suppressed</text>
+  <text x="185" y="145" class="b">below 10 ("&lt;10")</text>
+
+  <!-- Permit service -->
+  <rect x="450" y="45" width="270" height="110" rx="8" fill="#e8f0fb" stroke="#3b6db3" stroke-width="1.6"/>
+  <text x="465" y="70" class="t">Permit service (Arts. 67–68)</text>
+  <text x="465" y="92" class="b">Application with Art. 53 purpose</text>
+  <text x="465" y="110" class="b">submitted → under review →</text>
+  <text x="465" y="128" class="b">granted | refused → expired</text>
+  <text x="465" y="145" class="b">Public register of permits</text>
+
+  <!-- Released outputs -->
+  <rect x="900" y="45" width="270" height="110" rx="8" fill="#e9f6ec" stroke="#2e8b57" stroke-width="1.6"/>
+  <text x="915" y="70" class="t">Released outputs</text>
+  <text x="915" y="92" class="b">Approved aggregate results</text>
+  <text x="915" y="110" class="b">available for download</text>
+
+  <!-- Researcher arrows -->
+  <path d="M100,95 L168,95" class="ln" marker-end="url(#a)"/>
+  <path d="M400,100 L448,100" class="ln" marker-end="url(#a)"/>
+  <text x="404" y="92" class="l">apply</text>
+
+  <!-- Data boundary -->
+  <rect x="150" y="205" width="725" height="245" rx="10" fill="#fff8e6" stroke="#c98a00" stroke-width="2" stroke-dasharray="8 5"/>
+  <text x="165" y="228" class="s" font-weight="bold" fill="#8a5d00">PATIENT-LEVEL DATA: only the database and the SPE read rows</text>
+
+  <!-- CDM -->
+  <rect x="170" y="245" width="200" height="140" rx="8" fill="#fff" stroke="#c98a00" stroke-width="1.6"/>
+  <text x="185" y="270" class="t">OMOP CDM v5.4</text>
+  <text x="185" y="292" class="b">PostgreSQL 16</text>
+  <text x="185" y="310" class="b">Synthea persons</text>
+  <text x="185" y="328" class="b">ATHENA vocabularies</text>
+
+  <!-- Projection -->
+  <rect x="400" y="245" width="230" height="140" rx="8" fill="#fff" stroke="#c98a00" stroke-width="1.6"/>
+  <text x="415" y="270" class="t">Permit projection</text>
+  <text x="415" y="292" class="b">permit_&lt;id&gt;: filtered views,</text>
+  <text x="415" y="310" class="b">salted pseudonym IDs</text>
+  <text x="415" y="328" class="b">permit_&lt;id&gt;_cdm: CDM views</text>
+  <text x="415" y="346" class="b">for OHDSI tools</text>
+  <text x="415" y="364" class="b">spe_&lt;id&gt;: SELECT-only user</text>
+
+  <!-- SPE -->
+  <rect x="660" y="245" width="195" height="140" rx="8" fill="#fff" stroke="#c98a00" stroke-width="1.6"/>
+  <text x="675" y="270" class="t">SPE (Art. 73)</text>
+  <text x="675" y="292" class="b">JupyterLab container</text>
+  <text x="675" y="310" class="b">Python, R, OHDSI tools</text>
+  <text x="675" y="328" class="b">(CirceR, CohortGenerator)</text>
+  <text x="675" y="346" class="b">DB via internal network</text>
+
+  <!-- Data arrows -->
+  <path d="M370,315 L398,315" class="ln" marker-end="url(#a)"/>
+  <path d="M630,315 L658,315" class="ln" marker-end="url(#a)"/>
+  <path d="M575,155 L540,243" class="ln" marker-end="url(#a)"/>
+  <text x="584" y="178" class="l">on grant: provisioner creates</text>
+  <text x="584" y="192" class="l">projection, starts SPE</text>
+
+  <!-- Airlock -->
+  <rect x="900" y="245" width="270" height="140" rx="8" fill="#e9f6ec" stroke="#2e8b57" stroke-width="1.6"/>
+  <text x="915" y="270" class="t">Output airlock (Art. 73(2))</text>
+  <text x="915" y="292" class="b">1. Automated checks: small cells,</text>
+  <text x="915" y="310" class="b">ID columns, row-level JSON,</text>
+  <text x="915" y="328" class="b">binaries, numbers in images (OCR)</text>
+  <text x="915" y="346" class="b">2. Human review</text>
+  <text x="915" y="364" class="b">Failed checks cannot be approved</text>
+  <path d="M855,315 L898,315" class="ln" marker-end="url(#a)"/>
+  <path d="M1035,245 L1035,157" class="ln" marker-end="url(#a)"/>
+  <text x="1042" y="205" class="l">approved</text>
+
+  <!-- LLM gateway -->
+  <rect x="400" y="490" width="455" height="115" rx="8" fill="#f3ecfa" stroke="#6a3d9a" stroke-width="1.6"/>
+  <text x="415" y="515" class="t">LLM gateway (outside the data boundary)</text>
+  <text x="415" y="537" class="b">Mode A, discovery assistant: tools call the Discovery API only</text>
+  <text x="415" y="555" class="b">Mode B, SPE copilot: returns code that runs inside the SPE</text>
+  <text x="415" y="573" class="b">No tool returns rows · concept IDs only from tool results</text>
+  <text x="415" y="591" class="b">PII screening of prompts · stored skills (safety-checked)</text>
+
+  <!-- Gateway <-> SPE -->
+  <path d="M770,488 L770,387" class="lnp" marker-end="url(#ap)"/>
+  <path d="M800,387 L800,488" class="lnp" marker-end="url(#ap)"/>
+  <text x="762" y="420" class="lp" text-anchor="end">question,</text>
+  <text x="762" y="434" class="lp" text-anchor="end">error message</text>
+  <text x="808" y="430" class="lp">code</text>
+
+  <!-- Gateway <-> Discovery -->
+  <path d="M398,548 L135,548 L135,120 L168,120" class="lnp" marker-end="url(#ap)"/>
+  <text x="143" y="470" class="lp">tool calls:</text>
+  <text x="143" y="484" class="lp">concepts,</text>
+  <text x="143" y="498" class="lp">suppressed</text>
+  <text x="143" y="512" class="lp">counts</text>
+
+  <!-- Audit bar -->
+  <rect x="20" y="635" width="1150" height="42" rx="6" fill="#f2f2f2" stroke="#888" stroke-width="1.2"/>
+  <text x="595" y="661" class="b" text-anchor="middle">Audit log (Art. 73(1)(e)): permit transitions, container events, airlock decisions, LLM chats and tool calls</text>
+</svg>

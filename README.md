@@ -10,10 +10,16 @@ Five backend services built in phases, plus a unified Next.js frontend:
 |-------|---------|------|-------------|
 | 1 | `discovery_api` | 8003 | Public catalogue and concept search (FastAPI) |
 | 2 | `permit_service` | 8002 | Data access permit workflow - EHDS Articles 67-68 (FastAPI) |
-| 3 | `spe_provisioner` | 8004 | Isolated JupyterLab environments with no internet egress (Docker) |
+| 3 | `spe_provisioner` | 8004 | Permit-scoped JupyterLab environments (Docker) |
 | 4 | `output_airlock` | 8005 | Disclosure checking before results leave the SPE (FastAPI) |
 | 5 | `llm_gateway` | 8006 | LLM-assisted research assistant and in-SPE copilot (FastAPI) |
 | - | `web` | 3001 | Unified Next.js 14 frontend (TypeScript + Tailwind) |
+
+![Architecture: permit → SPE → airlock, with the LLM gateway outside the patient-level data boundary](docs/figures/architecture.png)
+
+Only the database and the SPE read patient rows. The LLM gateway stays outside that boundary: the discovery assistant calls aggregate-only tools, and the SPE copilot returns code that runs inside the SPE. Outputs leave only through the airlock. The SPE reaches Postgres over an internal Docker network, but outbound internet from the SPE container is not blocked yet.
+
+See [docs/architecture.md](docs/architecture.md) for the data flow, design decisions and schema layout, and [docs/ehds_mapping.md](docs/ehds_mapping.md) for the EHDS Article → implementation mapping.
 
 ## Stack
 
