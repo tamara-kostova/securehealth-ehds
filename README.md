@@ -198,4 +198,4 @@ Key test files for thesis evaluation:
 
 See `docs/ehds_mapping.md` for the full Article → implementation mapping.
 
-![Repo Card](https://gh-card.dev/repos/tamara-kostova/system-b-thesis.svg)
+![Repo Card](https://gh-card.dev/repos/tamara-kostova/securehealth-ehds.svg)

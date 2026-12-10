@@ -25,7 +25,7 @@ from shared.audit import log_event
 client = docker.from_env()
 
 SPE_IMAGE = os.getenv("SPE_IMAGE", "system-b-spe:latest")
-POSTGRES_CONTAINER = os.getenv("POSTGRES_CONTAINER_NAME", "system-b-thesis-postgres-1")
+POSTGRES_CONTAINER = os.getenv("POSTGRES_CONTAINER_NAME", "securehealth-ehds-postgres-1")
 POSTGRES_INTERNAL_PORT = 5432
 
 
