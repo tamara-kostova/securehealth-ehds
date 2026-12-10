@@ -110,6 +110,45 @@ curl -s -X POST http://localhost:8005/submissions/<submission_id>/reject \
 
 Submissions that fail the automated checks cannot be approved regardless of reviewer input.
 
+## Skill Synthesis (Mode B copilot)
+
+The in-SPE copilot can run on a small model (for example a local Ollama model) and get help from a more capable one. When the small model's code is unusable, or fails when the researcher runs it, the model set by `SKILL_SYNTH_PROVIDER` writes a reusable helper function, a *skill*. The small model then answers again with that function available.
+
+How a skill is handled:
+
+1. **Static check.** A new skill must be one function that only reads data and aggregates it. Imports outside a short allowlist, file or network access, `eval`/`exec`, export methods such as `to_csv`, write statements in SQL, and `SELECT` without aggregation or `LIMIT` are refused (`apps/llm_gateway/skill_safety.py`). A refused skill is logged and never stored.
+2. **Candidate.** A skill that passes is stored as `candidate` and used for the request that triggered it. An existing skill is never overwritten.
+3. **Validation in the SPE.** `run_assistant()` in the notebook runs the generated code against the permit's views and reports the outcome. The first successful run makes the skill `validated`; a failed run makes it `rejected`.
+4. **Review (optional).** A reviewer can approve or reject a skill. With `SKILL_REQUIRE_APPROVAL=true`, only approved skills are reused.
+5. **Reuse.** A validated or approved skill that matches a new question is given to the small model up front. Matching uses embeddings when `EMBEDDING_PROVIDER` is set, and keyword overlap otherwise.
+
+In a notebook:
+
+```python
+result = run_assistant("Count conditions per year")   # ask, run, retry once on error
+reply = ask_assistant("Count conditions per year")    # ask only, nothing is run
+```
+
+Reviewing skills:
+
+```bash
+curl -s "http://localhost:8006/skills?status=validated"
+curl -s -X POST http://localhost:8006/skills/<id>/approve \
+  -H "Content-Type: application/json" \
+  -d '{"password": "<REVIEWER_PASSWORD>", "reviewer": "<name>"}'
+```
+
+### Measuring whether skills help
+
+`evaluation/skill_eval.py` runs 30 analysis questions (`evaluation/questions.json`) three times on the same permit: with skills off, with skills on, and a second pass with skills on that reuses what the first pass stored. A question counts as solved when the generated code runs without an error and returns no person identifier; this checks that the code runs, not that the answer is correct. Run it with the permit's own database user, where a notebook would run:
+
+```bash
+PERMIT_ID=<id> DATABASE_URL=<SPE user URL> LLM_GATEWAY_URL=http://localhost:8006 \
+  python -m evaluation.skill_eval --out evaluation/results
+```
+
+It writes per-question rows and a summary with success rates, Wilson intervals and a paired McNemar test.
+
 ## Web Frontend Routes
 
 | Route | Description |
@@ -193,6 +232,8 @@ Key test files for thesis evaluation:
 | `test_airlock_checks.py` | Airlock catches exfiltration attempts; blocked submissions cannot be approved |
 | `test_llm_guardrails.py` | PII in prompt is rejected; concept IDs must come from tools |
 | `test_projection.py` | Patient subquery is scoped to permitted domains; teardown drops schema and user |
+| `test_skill_synthesis.py` | A failing primary model escalates to skill synthesis; stored skills are reused |
+| `test_skill_pipeline.py` | Unsafe skills are refused; skills are validated by a real run before reuse; the notebook helper and the evaluation harness work |
 
 ## EHDS Compliance
 

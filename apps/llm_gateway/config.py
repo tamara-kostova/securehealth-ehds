@@ -9,6 +9,16 @@ class Settings(BaseSettings):
     llm_provider: Literal["anthropic", "openai", "ollama"] = "ollama"
     # Provider used to synthesize skills when the primary LLM fails
     skill_synth_provider: Literal["anthropic", "openai", "ollama"] = "anthropic"
+    # When true, a skill is reused only after a reviewer approved it.
+    # When false, a skill that ran successfully once in an SPE may be reused.
+    skill_require_approval: bool = False
+    # Embeddings for skill retrieval ("none" = keyword overlap only)
+    embedding_provider: Literal["none", "ollama", "openai"] = "none"
+    ollama_embedding_model: str = "nomic-embed-text"
+    openai_embedding_model: str = "text-embedding-3-small"
+    # Minimum cosine similarity for an embedding match
+    skill_min_similarity: float = 0.55
+    reviewer_password: str = ""
 
     # Anthropic
     anthropic_api_key: str = ""

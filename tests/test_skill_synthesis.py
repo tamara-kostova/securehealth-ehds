@@ -123,14 +123,19 @@ def test_synthesis_triggered_when_primary_fails():
 
 
 def test_cached_skill_reused_without_synthesis():
-    """Cached skill is injected into the retry — synthesis LLM is never called."""
-    primary = _make_primary_mock("I don't know how to do that.", "good retry code")
+    """A stored skill is given to the primary LLM up front; synthesis is never called."""
+    primary = MagicMock()
+    primary.chat.return_value = MagicMock(
+        content="df = existing_skill(engine, pd, 'conditions')\nprint(df.head())",
+        tool_calls=[],
+    )
     cached = Skill(
         skill_id=42,
         name="existing_skill",
         description="Already stored.",
         code="def existing_skill(engine, pd, view_name): pass",
         trigger_keywords=["conditions", "count"],
+        status="validated",
     )
     synth = _make_synth_mock()
 
@@ -154,7 +159,11 @@ def test_cached_skill_reused_without_synthesis():
     synth.chat.assert_not_called()  # synthesis skipped — cache hit
     mock_store.assert_not_called()  # nothing new to store
     mock_inc.assert_called_once_with(42)  # use_count incremented
-    assert primary.chat.call_count == 2  # retry still happened
+    assert primary.chat.call_count == 1  # no failed first attempt: the skill was there
+    assert "existing_skill" in primary.chat.call_args.kwargs["system"]
+    body = resp.json()
+    assert body["skill_id"] == 42
+    assert body["skill_source"] == "cached"
 
 
 def test_synthesis_failure_returns_original_reply():
@@ -185,7 +194,7 @@ def test_synthesis_failure_returns_original_reply():
 
 
 def test_no_synthesis_when_primary_succeeds():
-    """When the primary LLM returns valid code, skill lookup is never triggered."""
+    """When the primary LLM returns valid code and no skill matches, nothing is synthesized."""
     valid_code = (
         "from sqlalchemy import text\n"
         "with engine.connect() as conn:\n"
@@ -198,7 +207,8 @@ def test_no_synthesis_when_primary_succeeds():
     with (
         patch("apps.llm_gateway.main.get_provider", return_value=primary),
         patch("apps.llm_gateway.main.get_skill_synth_provider", return_value=synth),
-        patch("apps.llm_gateway.main.find_matching_skills") as mock_find,
+        patch("apps.llm_gateway.main.find_matching_skills", return_value=[]),
+        patch("apps.llm_gateway.main.store_skill") as mock_store,
     ):
         resp = client.post(
             "/chat/spe",
@@ -210,9 +220,10 @@ def test_no_synthesis_when_primary_succeeds():
         )
 
     assert resp.status_code == 200
-    mock_find.assert_not_called()  # skill lookup never reached
     synth.chat.assert_not_called()  # synthesis never reached
+    mock_store.assert_not_called()
     assert primary.chat.call_count == 1
+    assert resp.json()["skill_id"] is None
 
 
 def test_skill_code_injected_into_retry_system_prompt():

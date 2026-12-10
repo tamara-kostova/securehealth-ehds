@@ -1,9 +1,20 @@
 """
-Skill synthesis store — persists LLM-generated reusable code skills in Postgres.
+Skill store: reusable analysis functions that a capable LLM writes for a smaller one.
 
-A skill is a Python function that a capable LLM synthesizes when the primary LLM
-cannot handle a request. Skills are stored permanently and retrieved by keyword
-matching so future similar queries benefit without another synthesis call.
+A skill is one Python function. It is synthesized when the primary LLM cannot produce
+working analysis code, either because its reply is unusable or because the code it
+wrote failed when the researcher ran it in the SPE.
+
+Life cycle of a skill:
+
+    candidate  -> validated   it ran in an SPE and returned an aggregate
+    candidate  -> rejected    it failed when run, or a reviewer refused it
+    validated  -> approved    a reviewer read the code and approved it
+    any        -> rejected    a reviewer refused it
+
+Only validated or approved skills are offered to later requests (only approved ones
+when SKILL_REQUIRE_APPROVAL is set). A stored skill is never overwritten: a new skill
+with a taken name is stored under a numbered name.
 """
 
 import re
@@ -13,6 +24,10 @@ from datetime import datetime
 from sqlalchemy import text
 
 from shared.db import engine
+
+from .embeddings import cosine
+
+STATUSES = ("candidate", "validated", "approved", "rejected")
 
 
 @dataclass
@@ -24,10 +39,40 @@ class Skill:
     skill_id: int | None = None
     created_at: datetime | None = None
     use_count: int = 0
+    status: str = "candidate"
+    source_provider: str = ""
+    embedding: list[float] | None = None
+    success_count: int = 0
+    failure_count: int = 0
+    reviewed_by: str | None = None
+
+
+_COLUMNS = (
+    "id, name, description, code, trigger_keywords, created_at, use_count, "
+    "status, source_provider, embedding, success_count, failure_count, reviewed_by"
+)
+
+
+def _to_skill(row) -> Skill:
+    return Skill(
+        skill_id=row.id,
+        name=row.name,
+        description=row.description,
+        code=row.code,
+        trigger_keywords=list(row.trigger_keywords or []),
+        created_at=row.created_at,
+        use_count=row.use_count,
+        status=row.status,
+        source_provider=row.source_provider or "",
+        embedding=list(row.embedding) if row.embedding else None,
+        success_count=row.success_count,
+        failure_count=row.failure_count,
+        reviewed_by=row.reviewed_by,
+    )
 
 
 def ensure_skills_table() -> None:
-    """Create llm_skills table if it does not exist. Non-fatal if DB is unavailable."""
+    """Create or upgrade the llm_skills table. Non-fatal if the DB is unavailable."""
     try:
         with engine.begin() as conn:
             conn.execute(text("""
@@ -41,75 +86,153 @@ def ensure_skills_table() -> None:
                     use_count   INTEGER      NOT NULL DEFAULT 0
                 )
             """))
+            # Columns added after the first release. Skills stored before then were
+            # reusable straight away, so they keep that standing as 'validated'.
+            for ddl in (
+                "status VARCHAR(20) NOT NULL DEFAULT 'validated'",
+                "source_provider VARCHAR(50) NOT NULL DEFAULT ''",
+                "embedding REAL[]",
+                "success_count INTEGER NOT NULL DEFAULT 0",
+                "failure_count INTEGER NOT NULL DEFAULT 0",
+                "reviewed_by VARCHAR(200)",
+                "reviewed_at TIMESTAMPTZ",
+            ):
+                conn.execute(text(f"ALTER TABLE llm_skills ADD COLUMN IF NOT EXISTS {ddl}"))
     except Exception:
         pass
 
 
 def store_skill(skill: Skill) -> Skill:
-    """Upsert a skill by name and return it with its database id."""
+    """Insert a new skill and return it with its database id.
+
+    An existing skill is never replaced. If the name is taken, the new skill is stored
+    as name_v2, name_v3, and so on.
+    """
+    base = skill.name
     try:
         with engine.begin() as conn:
-            row = conn.execute(
-                text("""
-                    INSERT INTO llm_skills (name, description, code, trigger_keywords)
-                    VALUES (:name, :description, :code, :keywords)
-                    ON CONFLICT (name) DO UPDATE
-                        SET description      = EXCLUDED.description,
-                            code             = EXCLUDED.code,
-                            trigger_keywords = EXCLUDED.trigger_keywords
-                    RETURNING id, created_at
-                """),
-                {
-                    "name": skill.name,
-                    "description": skill.description,
-                    "code": skill.code,
-                    "keywords": skill.trigger_keywords,
-                },
-            ).fetchone()
-            if row:
-                skill.skill_id = row.id
-                skill.created_at = row.created_at
+            for attempt in range(1, 51):
+                name = base if attempt == 1 else f"{base}_v{attempt}"
+                row = conn.execute(
+                    text("""
+                        INSERT INTO llm_skills
+                            (name, description, code, trigger_keywords,
+                             status, source_provider, embedding)
+                        VALUES (:name, :description, :code, :keywords,
+                                :status, :source_provider, :embedding)
+                        ON CONFLICT (name) DO NOTHING
+                        RETURNING id, created_at
+                    """),
+                    {
+                        "name": name,
+                        "description": skill.description,
+                        "code": skill.code,
+                        "keywords": skill.trigger_keywords,
+                        "status": skill.status,
+                        "source_provider": skill.source_provider,
+                        "embedding": skill.embedding,
+                    },
+                ).fetchone()
+                if row:
+                    skill.name = name
+                    skill.skill_id = row.id
+                    skill.created_at = row.created_at
+                    break
     except Exception:
         pass
     return skill
 
 
-def find_matching_skills(query: str, limit: int = 3) -> list[Skill]:
-    """Return up to `limit` skills ranked by keyword overlap with the query."""
+def reusable_statuses(require_approval: bool) -> tuple[str, ...]:
+    """Statuses a skill must have before it is offered to a later request."""
+    return ("approved",) if require_approval else ("validated", "approved")
+
+
+def _keyword_overlap(skill_keywords: list[str], words: set[str]) -> int:
+    kws: set[str] = set()
+    for kw in skill_keywords or []:
+        kws.update(re.findall(r"\w+", kw.lower()))
+    return len(kws & words)
+
+
+def rank_skills(
+    skills: list[Skill],
+    query: str,
+    query_embedding: list[float] | None = None,
+    min_similarity: float = 0.55,
+    limit: int = 3,
+) -> list[Skill]:
+    """Order skills by relevance to the query and drop the ones that do not match.
+
+    With a query embedding, a skill that has an embedding is scored by cosine similarity
+    and must reach `min_similarity`. A skill without one is scored by keyword overlap,
+    so retrieval still works when no embedding provider is configured.
+    """
     words = set(re.findall(r"\w+", query.lower()))
+    scored: list[tuple[float, int, Skill]] = []
+    for skill in skills:
+        overlap = _keyword_overlap(skill.trigger_keywords, words)
+        if query_embedding and skill.embedding:
+            similarity = cosine(query_embedding, skill.embedding)
+            if similarity < min_similarity:
+                continue
+            # Similarity decides; keyword overlap and past use only break ties.
+            scored.append((1.0 + similarity, overlap, skill))
+        elif overlap > 0:
+            scored.append((overlap / (overlap + 1.0), overlap, skill))
+    scored.sort(key=lambda s: (s[0], s[1], s[2].use_count), reverse=True)
+    return [skill for _, _, skill in scored[:limit]]
+
+
+def find_matching_skills(
+    query: str,
+    limit: int = 3,
+    statuses: tuple[str, ...] = ("validated", "approved"),
+    query_embedding: list[float] | None = None,
+    min_similarity: float = 0.55,
+) -> list[Skill]:
+    """Return up to `limit` reusable skills that match the query, best first."""
     try:
         with engine.connect() as conn:
-            rows = conn.execute(text("""
-                    SELECT id, name, description, code, trigger_keywords,
-                           created_at, use_count
-                    FROM llm_skills
-                    ORDER BY use_count DESC
-                """)).fetchall()
+            rows = conn.execute(
+                text(f"SELECT {_COLUMNS} FROM llm_skills WHERE status = ANY(:statuses)"),
+                {"statuses": list(statuses)},
+            ).fetchall()
     except Exception:
         return []
+    return rank_skills([_to_skill(r) for r in rows], query, query_embedding, min_similarity, limit)
 
-    scored: list[tuple[int, object]] = []
-    for row in rows:
-        kws: set[str] = set()
-        for kw in row.trigger_keywords or []:
-            kws.update(re.findall(r"\w+", kw.lower()))
-        overlap = len(kws & words)
-        if overlap > 0:
-            scored.append((overlap, row))
 
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [
-        Skill(
-            skill_id=row.id,
-            name=row.name,
-            description=row.description,
-            code=row.code,
-            trigger_keywords=list(row.trigger_keywords or []),
-            created_at=row.created_at,
-            use_count=row.use_count,
-        )
-        for _, row in scored[:limit]
-    ]
+def list_skills(status: str | None = None) -> list[Skill]:
+    """All stored skills, newest first, optionally filtered by status."""
+    try:
+        with engine.connect() as conn:
+            if status:
+                rows = conn.execute(
+                    text(
+                        f"SELECT {_COLUMNS} FROM llm_skills WHERE status = :s "
+                        "ORDER BY created_at DESC"
+                    ),
+                    {"s": status},
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    text(f"SELECT {_COLUMNS} FROM llm_skills ORDER BY created_at DESC")
+                ).fetchall()
+    except Exception:
+        return []
+    return [_to_skill(r) for r in rows]
+
+
+def get_skill(skill_id: int) -> Skill | None:
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(
+                text(f"SELECT {_COLUMNS} FROM llm_skills WHERE id = :id"), {"id": skill_id}
+            ).fetchone()
+    except Exception:
+        return None
+    return _to_skill(row) if row else None
 
 
 def increment_use_count(skill_id: int) -> None:
@@ -121,6 +244,70 @@ def increment_use_count(skill_id: int) -> None:
             )
     except Exception:
         pass
+
+
+def next_status_after_run(current: str, ok: bool) -> str:
+    """Status of a skill after one run in an SPE.
+
+    A candidate is promoted by its first successful run and rejected by a failed one.
+    A skill that already proved itself keeps its status: one failure on a different
+    question does not undo a validation or a reviewer's approval.
+    """
+    if current == "candidate":
+        return "validated" if ok else "rejected"
+    return current
+
+
+def record_outcome(skill_id: int, ok: bool) -> Skill | None:
+    """Record that code using this skill ran (ok) or failed in an SPE."""
+    skill = get_skill(skill_id)
+    if skill is None:
+        return None
+    new_status = next_status_after_run(skill.status, ok)
+    counter = "success_count" if ok else "failure_count"
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    f"UPDATE llm_skills SET {counter} = {counter} + 1, status = :status "
+                    "WHERE id = :id"
+                ),
+                {"status": new_status, "id": skill_id},
+            )
+    except Exception:
+        return None
+    skill.status = new_status
+    if ok:
+        skill.success_count += 1
+    else:
+        skill.failure_count += 1
+    return skill
+
+
+def review_skill(skill_id: int, approve: bool, reviewer: str) -> Skill | None:
+    """A reviewer's decision. Only a skill that has run successfully can be approved."""
+    skill = get_skill(skill_id)
+    if skill is None:
+        return None
+    if approve and skill.status not in ("validated", "approved"):
+        raise ValueError(
+            f"Skill is '{skill.status}'; only a skill that ran successfully can be approved"
+        )
+    new_status = "approved" if approve else "rejected"
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE llm_skills SET status = :status, reviewed_by = :reviewer, "
+                    "reviewed_at = NOW() WHERE id = :id"
+                ),
+                {"status": new_status, "reviewer": reviewer, "id": skill_id},
+            )
+    except Exception:
+        return None
+    skill.status = new_status
+    skill.reviewed_by = reviewer
+    return skill
 
 
 # ── Failure detection ──────────────────────────────────────────────────────────

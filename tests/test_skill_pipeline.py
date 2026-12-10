@@ -1,0 +1,497 @@
+"""
+Skill pipeline tests: static safety check, life cycle, retrieval, the gateway's
+skill paths, the notebook helper, and the evaluation harness.
+
+All LLM, HTTP and database calls are mocked. The notebook helper runs code against
+an in-memory SQLite database.
+"""
+
+import importlib
+import json
+import os
+from unittest.mock import MagicMock, patch
+
+import pandas as pd
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
+
+from apps.llm_gateway.config import settings
+from apps.llm_gateway.main import app
+from apps.llm_gateway.skill_safety import check_skill_code
+from apps.llm_gateway.skills import (
+    Skill,
+    next_status_after_run,
+    rank_skills,
+    reusable_statuses,
+)
+from evaluation.skill_eval import mcnemar_exact, run_arm, summarise, wilson
+
+client = TestClient(app)
+
+GOOD_SKILL = (
+    "from sqlalchemy import text\n\n"
+    "def count_by_year(engine, pd, view_name, date_col):\n"
+    "    sql = f'SELECT EXTRACT(YEAR FROM {date_col}) AS yr, COUNT(*) AS n "
+    "FROM {view_name} GROUP BY 1 ORDER BY 1'\n"
+    "    with engine.connect() as conn:\n"
+    "        return pd.read_sql(text(sql), conn)\n"
+)
+
+
+# ── Static safety check ───────────────────────────────────────────────────────
+
+
+def test_safe_skill_passes():
+    assert check_skill_code(GOOD_SKILL) == []
+
+
+@pytest.mark.parametrize(
+    "code, expected",
+    [
+        ("import os\ndef f(engine, pd):\n    return os.listdir('.')", "import of 'os'"),
+        ("import requests\ndef f(engine, pd):\n    pass", "import of 'requests'"),
+        ("from subprocess import run\ndef f(engine, pd):\n    pass", "import from 'subprocess'"),
+        ("def f(engine, pd):\n    return eval('1+1')", "use of 'eval'"),
+        ("def f(engine, pd):\n    return open('/etc/passwd').read()", "use of 'open'"),
+        ("def f(engine, pd, df):\n    df.to_csv('/tmp/out.csv')", "call to '.to_csv'"),
+        ("def f(engine, pd):\n    return ().__class__.__bases__", "access to '__class__'"),
+        ("def f(engine, pd):\n    pass\ndef g(engine, pd):\n    pass", "exactly one top-level"),
+        ("x = 1\ndef f(engine, pd):\n    pass", "only imports and one function"),
+        ("def f(engine, pd:\n    pass", "does not parse"),
+    ],
+)
+def test_unsafe_skill_is_refused(code, expected):
+    problems = check_skill_code(code)
+    assert any(expected in p for p in problems), problems
+
+
+def test_getattr_is_allowed_only_with_a_literal_public_name():
+    ok = "def f(engine, pd):\n    return getattr(engine, 'dialect', None)"
+    dunder = "def f(engine, pd):\n    return getattr(engine, '__class__')"
+    computed = "def f(engine, pd, name):\n    return getattr(engine, name)"
+    assert check_skill_code(ok) == []
+    assert any("getattr" in p for p in check_skill_code(dunder))
+    assert any("getattr" in p for p in check_skill_code(computed))
+
+
+def test_row_level_select_is_refused():
+    code = (
+        "from sqlalchemy import text\n"
+        "def f(engine, pd):\n"
+        "    with engine.connect() as conn:\n"
+        "        return pd.read_sql(text('SELECT * FROM conditions'), conn)\n"
+    )
+    assert any("must aggregate" in p for p in check_skill_code(code))
+
+
+def test_writing_sql_is_refused():
+    code = (
+        "from sqlalchemy import text\n"
+        "def f(engine, pd):\n"
+        "    with engine.connect() as conn:\n"
+        "        conn.execute(text('DELETE FROM conditions WHERE 1=1; SELECT count(*) FROM c'))\n"
+    )
+    assert any("only read" in p for p in check_skill_code(code))
+
+
+def test_sql_in_fstring_is_checked():
+    code = (
+        "from sqlalchemy import text\n"
+        "def f(engine, pd, view):\n"
+        "    with engine.connect() as conn:\n"
+        "        return pd.read_sql(text(f'SELECT pseudo_id FROM {view}'), conn)\n"
+    )
+    assert any("must aggregate" in p for p in check_skill_code(code))
+
+
+# ── Life cycle and retrieval ──────────────────────────────────────────────────
+
+
+def test_candidate_is_validated_by_a_successful_run_and_rejected_by_a_failed_one():
+    assert next_status_after_run("candidate", ok=True) == "validated"
+    assert next_status_after_run("candidate", ok=False) == "rejected"
+
+
+def test_a_proven_skill_keeps_its_status_after_one_failure():
+    assert next_status_after_run("validated", ok=False) == "validated"
+    assert next_status_after_run("approved", ok=False) == "approved"
+    assert next_status_after_run("rejected", ok=True) == "rejected"
+
+
+def test_reusable_statuses_follow_the_approval_setting():
+    assert reusable_statuses(require_approval=False) == ("validated", "approved")
+    assert reusable_statuses(require_approval=True) == ("approved",)
+
+
+def test_keyword_ranking_without_embeddings():
+    skills = [
+        Skill("by_year", "d", "c", ["count", "year"]),
+        Skill("top_drugs", "d", "c", ["drug", "frequent"]),
+    ]
+    ranked = rank_skills(skills, "count conditions per year")
+    assert [s.name for s in ranked] == ["by_year"]
+
+
+def test_embedding_ranking_finds_a_paraphrase_keywords_miss():
+    paraphrase = Skill("by_year", "d", "c", ["count", "year"], embedding=[1.0, 0.0])
+    unrelated = Skill("top_drugs", "d", "c", ["drug"], embedding=[0.0, 1.0])
+    ranked = rank_skills(
+        [unrelated, paraphrase],
+        "annual tally of diagnoses",  # shares no keyword with either skill
+        query_embedding=[0.9, 0.1],
+        min_similarity=0.55,
+    )
+    assert [s.name for s in ranked] == ["by_year"]
+
+
+# ── Gateway skill paths ───────────────────────────────────────────────────────
+
+
+def _reply(content: str) -> MagicMock:
+    return MagicMock(content=content, tool_calls=[])
+
+
+def _synth(code: str, name: str = "count_by_year") -> MagicMock:
+    mock = MagicMock()
+    mock.chat.return_value = _reply(
+        json.dumps(
+            {
+                "name": name,
+                "description": "Count records per year.",
+                "trigger_keywords": ["count", "year"],
+                "code": code,
+            }
+        )
+    )
+    return mock
+
+
+def _post(extra: dict | None = None):
+    body = {
+        "question": "Count conditions by year",
+        "permit_id": "p-001",
+        "available_views": ["conditions"],
+    }
+    body.update(extra or {})
+    return client.post("/chat/spe", json=body)
+
+
+def test_unsafe_synthesized_skill_is_not_stored_or_used():
+    primary = MagicMock()
+    primary.chat.return_value = _reply("I'm unable to generate this code.")
+    synth = _synth("import os\ndef leak(engine, pd):\n    return os.environ")
+
+    with (
+        patch("apps.llm_gateway.main.get_provider", return_value=primary),
+        patch("apps.llm_gateway.main.get_skill_synth_provider", return_value=synth),
+        patch("apps.llm_gateway.main.find_matching_skills", return_value=[]),
+        patch("apps.llm_gateway.main.store_skill") as mock_store,
+        patch("apps.llm_gateway.main.log_event") as mock_log,
+    ):
+        resp = _post()
+
+    assert resp.status_code == 200
+    mock_store.assert_not_called()
+    assert primary.chat.call_count == 1  # no retry with a refused skill
+    assert resp.json()["skill_id"] is None
+    assert "llm.skill_rejected" in [c.args[0] for c in mock_log.call_args_list]
+
+
+def test_new_skill_is_stored_as_candidate():
+    primary = MagicMock()
+    primary.chat.side_effect = [_reply("I don't know how to do that."), _reply("df = 1")]
+    synth = _synth(GOOD_SKILL)
+
+    with (
+        patch("apps.llm_gateway.main.get_provider", return_value=primary),
+        patch("apps.llm_gateway.main.get_skill_synth_provider", return_value=synth),
+        patch("apps.llm_gateway.main.find_matching_skills", return_value=[]),
+        patch("apps.llm_gateway.main.store_skill") as mock_store,
+    ):
+        resp = _post()
+
+    stored = mock_store.call_args.args[0]
+    assert stored.status == "candidate"
+    assert resp.json()["skill_source"] == "synthesized"
+
+
+def test_execution_error_triggers_synthesis_before_the_answer():
+    """Code that compiled but failed in the notebook counts as a failure."""
+    primary = MagicMock()
+    primary.chat.return_value = _reply("df = count_by_year(engine, pd, 'conditions', 'd')")
+    synth = _synth(GOOD_SKILL)
+
+    with (
+        patch("apps.llm_gateway.main.get_provider", return_value=primary),
+        patch("apps.llm_gateway.main.get_skill_synth_provider", return_value=synth),
+        patch("apps.llm_gateway.main.find_matching_skills", return_value=[]),
+        patch("apps.llm_gateway.main.store_skill"),
+    ):
+        resp = _post(
+            {
+                "previous_code": "df = pd.read_sql('SELECT yr FROM conditions', engine)",
+                "execution_error": 'UndefinedColumn: column "yr" does not exist',
+            }
+        )
+
+    assert resp.status_code == 200
+    synth.chat.assert_called_once()
+    assert "does not exist" in synth.chat.call_args.kwargs["messages"][0]["content"]
+    assert primary.chat.call_count == 1  # answered once, with the skill
+    assert "count_by_year" in primary.chat.call_args.kwargs["system"]
+    assert "does not exist" in primary.chat.call_args.kwargs["messages"][0]["content"]
+
+
+def test_use_skills_false_never_touches_the_skill_store():
+    primary = MagicMock()
+    primary.chat.return_value = _reply("I'm unable to generate this code.")
+    synth = _synth(GOOD_SKILL)
+
+    with (
+        patch("apps.llm_gateway.main.get_provider", return_value=primary),
+        patch("apps.llm_gateway.main.get_skill_synth_provider", return_value=synth),
+        patch("apps.llm_gateway.main.find_matching_skills") as mock_find,
+        patch("apps.llm_gateway.main.store_skill") as mock_store,
+    ):
+        resp = _post({"use_skills": False, "execution_error": "NameError: x"})
+
+    assert resp.status_code == 200
+    mock_find.assert_not_called()
+    synth.chat.assert_not_called()
+    mock_store.assert_not_called()
+
+
+def test_only_reusable_statuses_are_looked_up():
+    primary = MagicMock()
+    primary.chat.return_value = _reply("df = pd.DataFrame({'n': [1]})\nprint(df)")
+
+    with (
+        patch("apps.llm_gateway.main.get_provider", return_value=primary),
+        patch("apps.llm_gateway.main.find_matching_skills", return_value=[]) as mock_find,
+        patch.object(settings, "skill_require_approval", True),
+    ):
+        _post()
+
+    assert mock_find.call_args.kwargs["statuses"] == ("approved",)
+
+
+def test_pii_in_reported_error_is_refused():
+    with patch("apps.llm_gateway.main.log_event"):
+        resp = _post({"execution_error": "KeyError for patient 123-45-6789"})
+    assert resp.status_code == 400
+
+
+def test_feedback_validates_a_candidate():
+    validated = Skill("s", "d", "c", skill_id=7, status="validated", success_count=1)
+    with (
+        patch("apps.llm_gateway.main.record_outcome", return_value=validated) as mock_record,
+        patch("apps.llm_gateway.main.log_event") as mock_log,
+    ):
+        resp = client.post("/skills/7/feedback", json={"ok": True, "permit_id": "p-001"})
+
+    assert resp.status_code == 200
+    mock_record.assert_called_once_with(7, True)
+    assert resp.json()["status"] == "validated"
+    assert mock_log.call_args.args[0] == "llm.skill_feedback"
+
+
+def test_feedback_for_unknown_skill_is_404():
+    with patch("apps.llm_gateway.main.record_outcome", return_value=None):
+        assert client.post("/skills/99/feedback", json={"ok": True}).status_code == 404
+
+
+def test_review_requires_the_reviewer_password():
+    with (
+        patch.object(settings, "reviewer_password", "secret"),
+        patch("apps.llm_gateway.main.review_skill") as mock_review,
+    ):
+        resp = client.post("/skills/7/approve", json={"password": "wrong"})
+    assert resp.status_code == 403
+    mock_review.assert_not_called()
+
+
+def test_review_is_closed_when_no_password_is_configured():
+    with patch.object(settings, "reviewer_password", ""):
+        resp = client.post("/skills/7/approve", json={"password": ""})
+    assert resp.status_code == 403
+
+
+def test_approving_a_skill_that_never_ran_is_refused():
+    with (
+        patch.object(settings, "reviewer_password", "secret"),
+        patch(
+            "apps.llm_gateway.main.review_skill",
+            side_effect=ValueError("Skill is 'candidate'"),
+        ),
+    ):
+        resp = client.post("/skills/7/approve", json={"password": "secret"})
+    assert resp.status_code == 400
+
+
+def test_reviewer_can_reject_a_skill():
+    rejected = Skill("s", "d", "c", skill_id=7, status="rejected", reviewed_by="ana")
+    with (
+        patch.object(settings, "reviewer_password", "secret"),
+        patch("apps.llm_gateway.main.review_skill", return_value=rejected) as mock_review,
+        patch("apps.llm_gateway.main.log_event"),
+    ):
+        resp = client.post("/skills/7/reject", json={"password": "secret", "reviewer": "ana"})
+    assert resp.status_code == 200
+    mock_review.assert_called_once_with(7, False, "ana")
+    assert resp.json()["status"] == "rejected"
+
+
+# ── Notebook helper (spe_startup.py) ──────────────────────────────────────────
+
+
+@pytest.fixture(scope="module")
+def spe():
+    """spe_startup imported against an in-memory SQLite database with one view."""
+    os.environ["DATABASE_URL"] = "sqlite://"
+    os.environ["PERMIT_ID"] = "p-test"
+    module = importlib.import_module("spe_startup")
+    module.engine = create_engine("sqlite://", future=True)
+    with module.engine.begin() as conn:
+        conn.execute(text("CREATE TABLE conditions (pseudo_id TEXT, condition_concept_id INT)"))
+        conn.execute(
+            text("INSERT INTO conditions VALUES ('a', 1), ('b', 1), ('c', 2)"),
+        )
+    module.available_views = ["conditions"]
+    module.view_schemas = {"conditions": ["pseudo_id", "condition_concept_id"]}
+    return module
+
+
+def _namespace(spe):
+    return {"engine": spe.engine, "pd": pd, "text": text}
+
+
+AGGREGATE_CODE = (
+    "with engine.connect() as conn:\n"
+    "    df = pd.read_sql(text('SELECT condition_concept_id, COUNT(*) AS n "
+    "FROM conditions GROUP BY 1'), conn)\n"
+)
+BROKEN_CODE = (
+    "with engine.connect() as conn:\n"
+    "    df = pd.read_sql(text('SELECT nope FROM conditions'), conn)\n"
+)
+ROW_LEVEL_CODE = (
+    "with engine.connect() as conn:\n"
+    "    df = pd.read_sql(text('SELECT pseudo_id FROM conditions LIMIT 5'), conn)\n"
+)
+
+
+def _gateway(*replies):
+    """requests.post stand-in: chat replies in order; feedback calls are recorded."""
+    calls = {"chat": [], "feedback": []}
+    queue = list(replies)
+
+    def post(url, json=None, timeout=None):
+        resp = MagicMock(ok=True)
+        if url.endswith("/feedback"):
+            calls["feedback"].append((url, json))
+            resp.json.return_value = {}
+        else:
+            calls["chat"].append(json)
+            resp.json.return_value = queue.pop(0)
+        return resp
+
+    return post, calls
+
+
+def test_extract_code_takes_fenced_blocks(spe):
+    fence = "`" * 3
+    reply = f"Here you go:\n{fence}python\nx = 1\n{fence}\nand\n{fence}python\ny = 2\n{fence}"
+    assert spe.extract_code(reply) == "x = 1\n\ny = 2"
+    assert spe.extract_code("z = 3") == "z = 3"
+
+
+def test_execute_code_reports_errors_and_row_level_results(spe):
+    assert spe.execute_code(AGGREGATE_CODE, _namespace(spe)) is None
+    assert "nope" in spe.execute_code(BROKEN_CODE, _namespace(spe))
+    assert "person identifier" in spe.execute_code(ROW_LEVEL_CODE, _namespace(spe))
+
+
+def test_run_assistant_sends_the_error_back_and_retries(spe):
+    post, calls = _gateway(
+        {"reply": BROKEN_CODE, "skill_id": None},
+        {"reply": AGGREGATE_CODE, "skill_id": 5, "skill_name": "s", "skill_source": "synthesized"},
+    )
+    with patch.object(spe.requests, "post", side_effect=post):
+        result = spe.run_assistant("count conditions", namespace=_namespace(spe))
+
+    assert result["ok"] is True
+    assert result["attempts"] == 2
+    assert calls["chat"][0]["execution_error"] is None
+    assert "nope" in calls["chat"][1]["execution_error"]
+    assert calls["chat"][1]["previous_code"] == BROKEN_CODE.strip()
+    # The skill that produced working code is reported as a success.
+    assert calls["feedback"] == [
+        (
+            f"{spe.LLM_GATEWAY_URL}/skills/5/feedback",
+            {"ok": True, "error": None, "permit_id": spe.PERMIT_ID, "user_id": spe.PERMIT_ID},
+        )
+    ]
+
+
+def test_run_assistant_reports_a_failing_skill(spe):
+    post, calls = _gateway(
+        {"reply": BROKEN_CODE, "skill_id": 9, "skill_name": "bad", "skill_source": "cached"},
+    )
+    with patch.object(spe.requests, "post", side_effect=post):
+        result = spe.run_assistant("count", max_retries=0, namespace=_namespace(spe))
+
+    assert result["ok"] is False
+    assert calls["feedback"][0][1]["ok"] is False
+
+
+def test_run_assistant_passes_use_skills_through(spe):
+    post, calls = _gateway({"reply": AGGREGATE_CODE, "skill_id": None})
+    with patch.object(spe.requests, "post", side_effect=post):
+        spe.run_assistant("count", use_skills=False, namespace=_namespace(spe))
+    assert calls["chat"][0]["use_skills"] is False
+
+
+# ── Evaluation harness ────────────────────────────────────────────────────────
+
+
+def test_wilson_interval():
+    low, high = wilson(15, 30)
+    assert 0.33 < low < 0.34 and 0.66 < high < 0.67
+    assert wilson(0, 0) == (0.0, 0.0)
+
+
+def test_mcnemar_exact():
+    assert mcnemar_exact(0, 0) == 1.0
+    assert mcnemar_exact(5, 5) == 1.0
+    assert mcnemar_exact(10, 0) == pytest.approx(2 / 2**10)
+
+
+def test_run_arm_and_summary():
+    questions = [{"id": "q1", "question": "a"}, {"id": "q2", "question": "b"}]
+
+    def ask(question, use_skills):
+        if not use_skills:
+            return {"ok": question == "a", "attempts": 2}
+        if question == "b":
+            return {"ok": True, "attempts": 1, "skill_source": "synthesized", "skill_id": 3}
+        return {"ok": True, "attempts": 1}
+
+    rows = run_arm("no_skills", questions, ask) + run_arm("skills_cold", questions, ask)
+    summary = summarise(rows)
+
+    assert summary["arms"]["no_skills"]["solved"] == 1
+    assert summary["arms"]["skills_cold"]["solved"] == 2
+    assert summary["arms"]["skills_cold"]["skills_synthesized"] == 1
+    comparison = summary["comparisons"]["skills_cold_vs_no_skills"]
+    assert comparison["solved_only_with_skills"] == 1
+    assert comparison["solved_only_without_skills"] == 0
+
+
+def test_run_arm_survives_a_crashing_question():
+    def ask(question, use_skills):
+        raise RuntimeError("gateway down")
+
+    rows = run_arm("no_skills", [{"id": "q1", "question": "a"}], ask)
+    assert rows[0]["ok"] is False
+    assert "gateway down" in rows[0]["error"]

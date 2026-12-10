@@ -17,3 +17,5 @@ synthea/vocab/
 # Test documents
 bad_output.csv
 clean_output.csv
+# Skill evaluation outputs
+evaluation/results/
