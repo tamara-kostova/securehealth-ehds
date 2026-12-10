@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     # Sampling temperature for the Ollama primary model (unset = the model's default).
     # Set it to 0 for repeatable evaluation runs.
     llm_temperature: float | None = None
+    # Upper bound on the Ollama model's reply, in tokens. A small model can fall into a
+    # loop and generate for minutes; analysis code needs a few hundred tokens.
+    llm_max_tokens: int | None = 2000
     reviewer_password: str = ""
 
     # Anthropic

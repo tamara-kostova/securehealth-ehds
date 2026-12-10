@@ -154,6 +154,8 @@ class OllamaProvider(_OpenAICompatibleProvider):
         )
         if settings.llm_temperature is not None:
             self._extra_params["temperature"] = settings.llm_temperature
+        if settings.llm_max_tokens is not None:
+            self._extra_params["max_tokens"] = settings.llm_max_tokens
 
 
 @functools.lru_cache(maxsize=1)

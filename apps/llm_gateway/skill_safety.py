@@ -138,13 +138,16 @@ def check_skill_code(code: str) -> list[str]:
         elif isinstance(node, (ast.AsyncFunctionDef, ast.ClassDef, ast.Global, ast.Nonlocal)):
             problems.append(f"{type(node).__name__} is not allowed")
 
-    for literal in _string_literals(tree):
-        if not _SQL_SELECT.search(literal):
-            continue
-        if _SQL_WRITE.search(literal):
-            problems.append("SQL may only read data")
-        if not _SQL_AGGREGATE.search(literal):
-            problems.append("every SELECT must aggregate (GROUP BY or an aggregate) or use LIMIT")
+    # SQL is often assembled from several strings (a SELECT list here, a GROUP BY there),
+    # so aggregation is judged over all of the function's strings together. This is a
+    # coarse filter; the run in the SPE, which refuses a result that still carries a
+    # person identifier, and the output airlock are the checks that look at real output.
+    literals = _string_literals(tree)
+    sql_parts = [s for s in literals if _SQL_SELECT.search(s)]
+    if any(_SQL_WRITE.search(s) for s in sql_parts):
+        problems.append("SQL may only read data")
+    if sql_parts and not _SQL_AGGREGATE.search(" ".join(literals)):
+        problems.append("every SELECT must aggregate (GROUP BY or an aggregate) or use LIMIT")
 
     # Keep the order, drop repeats.
     return list(dict.fromkeys(problems))

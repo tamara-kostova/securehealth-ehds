@@ -85,6 +85,19 @@ def test_row_level_select_is_refused():
     assert any("must aggregate" in p for p in check_skill_code(code))
 
 
+def test_sql_assembled_from_several_strings_is_judged_as_a_whole():
+    code = (
+        "from sqlalchemy import text\n"
+        "def f(engine, pd, view):\n"
+        "    select = f'SELECT month, n FROM (SELECT 1 AS month, 2 AS n FROM {view}) t'\n"
+        "    inner = 'SELECT EXTRACT(MONTH FROM d) AS month, COUNT(*) AS n'\n"
+        "    sql = inner + f' FROM {view} ' + 'GROUP BY 1'\n"
+        "    with engine.connect() as conn:\n"
+        "        return pd.read_sql(text(sql), conn), select\n"
+    )
+    assert check_skill_code(code) == []
+
+
 def test_writing_sql_is_refused():
     code = (
         "from sqlalchemy import text\n"
