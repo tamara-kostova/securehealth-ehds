@@ -84,6 +84,10 @@ def ask_assistant(question: str, use_skills: bool = True) -> str:
     """Ask the in-SPE LLM copilot. Queries are scoped to this permit's views only."""
     global last_assistant_response
     reply, last_assistant_response = _post_chat(question, use_skills)
+    skill_code = last_assistant_response.get("skill_code")
+    if skill_code:
+        # The reply calls this helper; show it first so pasted code runs as it stands.
+        reply = f"{_FENCE}python\n{skill_code.strip()}\n{_FENCE}\n\n{reply}"
     return reply
 
 
@@ -178,7 +182,13 @@ def run_assistant(
                 "skill_source": None,
             }
         code = extract_code(reply)
-        error = execute_code(code, namespace)
+        error = None
+        if data.get("skill_code"):
+            # Define the helper the reply is told to call. It passed the gateway's
+            # static check before it was stored.
+            error = execute_code(data["skill_code"], namespace)
+        if error is None:
+            error = execute_code(code, namespace)
         _send_skill_feedback(data.get("skill_id"), error is None, error)
         if error is None:
             break

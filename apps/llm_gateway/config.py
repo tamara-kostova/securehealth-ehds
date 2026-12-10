@@ -17,7 +17,13 @@ class Settings(BaseSettings):
     ollama_embedding_model: str = "nomic-embed-text"
     openai_embedding_model: str = "text-embedding-3-small"
     # Minimum cosine similarity for an embedding match
-    skill_min_similarity: float = 0.55
+    # Deliberately high: on OMOP questions, unrelated questions about the same views score
+    # 0.6-0.9 with general-purpose embedding models, and a mismatched skill misleads the
+    # primary model more than no skill does.
+    skill_min_similarity: float = 0.85
+    # Sampling temperature for the Ollama primary model (unset = the model's default).
+    # Set it to 0 for repeatable evaluation runs.
+    llm_temperature: float | None = None
     reviewer_password: str = ""
 
     # Anthropic

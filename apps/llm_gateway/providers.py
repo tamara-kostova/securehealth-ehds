@@ -91,6 +91,8 @@ class _OpenAICompatibleProvider(LLMProvider):
 
         self._client = OpenAI(api_key=api_key or "ollama", base_url=base_url)
         self._model = model
+        # Request parameters a subclass adds to every call (for example temperature).
+        self._extra_params: dict[str, Any] = {}
 
     @property
     def model(self) -> str:
@@ -110,6 +112,7 @@ class _OpenAICompatibleProvider(LLMProvider):
         all_messages.extend(_to_openai_messages(messages))
 
         kwargs: dict[str, Any] = {"model": self.model, "messages": all_messages}
+        kwargs.update(self._extra_params)
         if tools:
             kwargs["tools"] = [_to_openai_tool(t) for t in tools]
             kwargs["tool_choice"] = "auto"
@@ -149,6 +152,8 @@ class OllamaProvider(_OpenAICompatibleProvider):
             base_url=f"{settings.ollama_base_url}/v1",
             model=settings.ollama_model,
         )
+        if settings.llm_temperature is not None:
+            self._extra_params["temperature"] = settings.llm_temperature
 
 
 @functools.lru_cache(maxsize=1)

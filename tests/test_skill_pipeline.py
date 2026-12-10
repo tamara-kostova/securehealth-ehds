@@ -25,7 +25,7 @@ from apps.llm_gateway.skills import (
     rank_skills,
     reusable_statuses,
 )
-from evaluation.skill_eval import mcnemar_exact, run_arm, summarise, wilson
+from evaluation.skill_eval import load_rows, mcnemar_exact, run_arm, summarise, wilson
 
 client = TestClient(app)
 
@@ -495,3 +495,125 @@ def test_run_arm_survives_a_crashing_question():
     rows = run_arm("no_skills", [{"id": "q1", "question": "a"}], ask)
     assert rows[0]["ok"] is False
     assert "gateway down" in rows[0]["error"]
+
+
+def test_run_arm_writes_rows_as_it_goes_and_resumes(tmp_path):
+    questions = [{"id": "q1", "question": "a"}, {"id": "q2", "question": "b"}]
+    rows_path = tmp_path / "rows.csv"
+    asked = []
+
+    def ask(question, use_skills):
+        asked.append(question)
+        print("a table the generated code printed")  # must not reach the log
+        return {"ok": True, "attempts": 1}
+
+    run_arm("no_skills", questions[:1], ask, rows_path=rows_path)
+    saved = load_rows(rows_path)
+    assert [(r["arm"], r["question_id"], r["ok"]) for r in saved] == [("no_skills", "q1", True)]
+
+    done = {(r["arm"], r["question_id"]) for r in saved}
+    run_arm("no_skills", questions, ask, rows_path=rows_path, done=done)
+    assert asked == ["a", "b"]  # q1 was not asked again
+    assert [r["question_id"] for r in load_rows(rows_path)] == ["q1", "q2"]
+
+
+# ── Fixes that came out of the first evaluation run ───────────────────────────
+
+
+def test_one_shared_keyword_is_not_a_match():
+    skill = Skill("patients_by_year", "d", "c", ["patients", "year", "conditions"])
+    assert rank_skills([skill], "how many patients take drugs") == []
+    assert rank_skills([skill], "patients per year with conditions") == [skill]
+
+
+def test_unrelated_question_below_the_similarity_threshold_is_not_a_match():
+    skill = Skill("by_year", "d", "c", ["count", "year"], embedding=[1.0, 0.0])
+    # cosine 0.8: typical for two different questions about the same views
+    assert rank_skills([skill], "something else", query_embedding=[0.8, 0.6]) == []
+
+
+def test_response_carries_the_skill_code_and_the_prompt_shows_how_to_call_it():
+    primary = MagicMock()
+    primary.chat.return_value = _reply("df = by_year(engine, pd, 'conditions')")
+    cached = Skill(
+        "by_year",
+        "Count per year.",
+        "def by_year(engine, pd, view): pass",
+        ["count", "year"],
+        skill_id=3,
+        status="validated",
+        example_call="df = by_year(engine, pd, 'conditions')",
+    )
+    with (
+        patch("apps.llm_gateway.main.get_provider", return_value=primary),
+        patch("apps.llm_gateway.main.find_matching_skills", return_value=[cached]),
+        patch("apps.llm_gateway.main.increment_use_count"),
+    ):
+        resp = _post()
+
+    assert resp.json()["skill_code"] == cached.code
+    system = primary.chat.call_args.kwargs["system"]
+    assert "ALREADY DEFINED" in system
+    assert cached.example_call in system
+
+
+def test_example_call_from_the_skill_writer_is_stored():
+    primary = MagicMock()
+    primary.chat.side_effect = [_reply("I don't know how to do that."), _reply("df = 1")]
+    synth = MagicMock()
+    synth.chat.return_value = _reply(
+        json.dumps(
+            {
+                "name": "count_by_year",
+                "description": "Count per year.",
+                "trigger_keywords": ["count", "year"],
+                "code": GOOD_SKILL,
+                "example_call": "df = count_by_year(engine, pd, 'conditions', 'condition_start_date')",
+            }
+        )
+    )
+    with (
+        patch("apps.llm_gateway.main.get_provider", return_value=primary),
+        patch("apps.llm_gateway.main.get_skill_synth_provider", return_value=synth),
+        patch("apps.llm_gateway.main.find_matching_skills", return_value=[]),
+        patch("apps.llm_gateway.main.store_skill") as mock_store,
+    ):
+        _post()
+    assert mock_store.call_args.args[0].example_call.startswith("df = count_by_year(")
+
+
+SKILL_FOR_NOTEBOOK = (
+    "def count_rows(engine, pd, view):\n"
+    "    with engine.connect() as conn:\n"
+    "        return pd.read_sql(text(f'SELECT COUNT(*) AS n FROM {view}'), conn)\n"
+)
+
+
+def test_run_assistant_defines_the_skill_before_running_the_reply(spe):
+    """The reply only calls the skill; the helper has to define it in the kernel."""
+    post, calls = _gateway(
+        {
+            "reply": "df = count_rows(engine, pd, 'conditions')",
+            "skill_id": 4,
+            "skill_name": "count_rows",
+            "skill_source": "cached",
+            "skill_code": SKILL_FOR_NOTEBOOK,
+        }
+    )
+    namespace = _namespace(spe)
+    with patch.object(spe.requests, "post", side_effect=post):
+        result = spe.run_assistant("how many condition rows", namespace=namespace)
+
+    assert result["ok"] is True
+    assert int(namespace["df"]["n"][0]) == 3
+    assert calls["feedback"][0][1]["ok"] is True
+
+
+def test_ask_assistant_shows_the_skill_so_pasted_code_runs(spe):
+    post, _ = _gateway(
+        {"reply": "df = count_rows(engine, pd, 'conditions')", "skill_code": SKILL_FOR_NOTEBOOK}
+    )
+    with patch.object(spe.requests, "post", side_effect=post):
+        reply = spe.ask_assistant("how many condition rows")
+    assert reply.index("def count_rows") < reply.index("df = count_rows")
+    assert spe.execute_code(spe.extract_code(reply), _namespace(spe)) is None

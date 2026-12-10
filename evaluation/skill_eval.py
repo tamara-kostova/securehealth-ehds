@@ -19,11 +19,15 @@ Run it where a notebook would run, with the permit's own database user:
         python -m evaluation.skill_eval --out evaluation/results
 
 The gateway must be running with a small primary model (for example LLM_PROVIDER=ollama)
-and a capable SKILL_SYNTH_PROVIDER. The skills arms add skills to the gateway's store.
+and a capable SKILL_SYNTH_PROVIDER. The skills arms add skills to the gateway's store, so
+start from an empty store for a clean cold pass. Rows are written as they are produced;
+running the command again resumes an interrupted run (delete the results to start over).
 """
 
 import argparse
+import contextlib
 import csv
+import io
 import json
 import math
 import signal
@@ -107,46 +111,79 @@ def _raise_timeout(signum, frame):
     raise _Timeout()
 
 
-def run_arm(arm: str, questions: list[dict], ask, timeout_s: int = 300) -> list[dict]:
+FIELDS = ["arm", "question_id", "ok", "attempts", "skill_source", "skill_id", "error"]
+
+
+def load_rows(path: Path) -> list[dict]:
+    """Rows already written by an earlier, interrupted run."""
+    if not path.exists():
+        return []
+    with open(path, newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    for row in rows:
+        row["ok"] = row["ok"] == "True"
+        row["attempts"] = int(row["attempts"] or 0)
+    return rows
+
+
+def run_arm(
+    arm: str,
+    questions: list[dict],
+    ask,
+    timeout_s: int = 300,
+    rows_path: Path | None = None,
+    done: set | None = None,
+) -> list[dict]:
     """Run every question in one arm.
 
     `ask(question, use_skills)` must return the dict that spe_startup.run_assistant
     returns. It is a parameter so the loop can be tested without a gateway.
+
+    With `rows_path`, each row is appended to that CSV as soon as it is known, and
+    questions listed in `done` (as (arm, question_id)) are skipped, so an interrupted
+    run can be resumed.
     """
     use_skills = arm != "no_skills"
     rows = []
     for item in questions:
+        if done and (arm, item["id"]) in done:
+            continue
         signal.signal(signal.SIGALRM, _raise_timeout)
         signal.alarm(timeout_s)
         try:
-            result = ask(item["question"], use_skills)
+            # The generated code often prints whole tables; keep them out of the log.
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = ask(item["question"], use_skills)
         except _Timeout:
             result = {"ok": False, "attempts": 0, "error": f"timed out after {timeout_s}s"}
         except Exception as exc:  # a crash in one question must not stop the run
             result = {"ok": False, "attempts": 0, "error": f"{type(exc).__name__}: {exc}"}
         finally:
             signal.alarm(0)
-        rows.append(
-            {
-                "arm": arm,
-                "question_id": item["id"],
-                "ok": bool(result.get("ok")),
-                "attempts": int(result.get("attempts") or 0),
-                "skill_source": result.get("skill_source") or "",
-                "skill_id": result.get("skill_id") or "",
-                "error": (result.get("error") or "")[:300],
-            }
-        )
-        print(f"[{arm}] {item['id']}: {'ok' if rows[-1]['ok'] else 'FAILED'}", flush=True)
+        row = {
+            "arm": arm,
+            "question_id": item["id"],
+            "ok": bool(result.get("ok")),
+            "attempts": int(result.get("attempts") or 0),
+            "skill_source": result.get("skill_source") or "",
+            "skill_id": result.get("skill_id") or "",
+            "error": (result.get("error") or "")[:300],
+        }
+        rows.append(row)
+        if rows_path is not None:
+            new_file = not rows_path.exists()
+            rows_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(rows_path, "a", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=FIELDS)
+                if new_file:
+                    writer.writeheader()
+                writer.writerow(row)
+        print(f"[{arm}] {item['id']}: {'ok' if row['ok'] else 'FAILED'}", flush=True)
     return rows
 
 
-def write_outputs(rows: list[dict], out_dir: Path) -> dict:
+def write_summary(rows: list[dict], out_dir: Path) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
-    with open(out_dir / "skill_eval_rows.csv", "w", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
-        writer.writeheader()
-        writer.writerows(rows)
     summary = summarise(rows)
     (out_dir / "skill_eval_summary.json").write_text(json.dumps(summary, indent=2))
     return summary
@@ -183,10 +220,15 @@ def main() -> None:
         )
 
     questions = json.loads(Path(args.questions).read_text())
-    rows: list[dict] = []
+    out_dir = Path(args.out)
+    rows_path = out_dir / "skill_eval_rows.csv"
+    rows = load_rows(rows_path)  # resume: rows from an interrupted run are kept
+    done = {(r["arm"], r["question_id"]) for r in rows}
+    if done:
+        print(f"Resuming: {len(done)} question runs already recorded in {rows_path}")
     for arm in args.arms:
-        rows += run_arm(arm, questions, ask, timeout_s=args.timeout)
-    summary = write_outputs(rows, Path(args.out))
+        rows += run_arm(arm, questions, ask, timeout_s=args.timeout, rows_path=rows_path, done=done)
+    summary = write_summary(rows, out_dir)
     print(json.dumps(summary, indent=2))
 
 

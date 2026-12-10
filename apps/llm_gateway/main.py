@@ -145,6 +145,9 @@ class ChatResponse(BaseModel):
     skill_id: int | None = None
     skill_name: str | None = None
     skill_source: str | None = None  # "cached" or "synthesized"
+    # The skill's source. The notebook helper defines it in the kernel before running
+    # the reply, because the primary LLM is told to call it, not to write it out.
+    skill_code: str | None = None
 
 
 class SkillFeedback(BaseModel):
@@ -234,7 +237,9 @@ def _synthesize_skill(
         "Synthesize a reusable Python helper function.\n"
         "Return ONLY this JSON (no markdown):\n"
         '{"name": "skill_snake_case", "description": "one sentence", '
-        '"trigger_keywords": ["kw1", "kw2"], "code": "def skill_name(engine, pd, ...):\\n    ..."}'
+        '"trigger_keywords": ["kw1", "kw2"], "code": "def skill_name(engine, pd, ...):\\n    ...", '
+        '"example_call": "result = skill_name(engine, pd, <real view and column names for this task>)"}\n'
+        "example_call must be one line of Python that solves the TASK with the function."
     )
 
     try:
@@ -264,9 +269,12 @@ def _synthesize_skill(
                 details={"skill": skill.name, "stage": "static_check", "reasons": problems[:5]},
             )
             return None
-        skill.embedding = embed(
-            f"{skill.description} {' '.join(skill.trigger_keywords)} {question}"
-        )
+        example = str(data.get("example_call") or "").strip()
+        if "\n" not in example and skill.name in example and len(example) <= 300:
+            skill.example_call = example
+        # The skill is found again by comparing a new question with the one it was
+        # written for, so that is what gets embedded.
+        skill.embedding = embed(question)
         log_event(
             "llm.skill_synthesized",
             actor=user_id,
@@ -383,12 +391,21 @@ def chat(req: ChatRequest):
 
 
 def _with_skill(skill: Skill) -> str:
-    """Mode B system prompt with a skill's code appended for the primary LLM to call."""
-    return (
-        _MODE_B_SYSTEM + "\n\nA helper skill function has been provided for you. "
-        "Call it in your solution — do not redefine it:\n"
+    """Mode B system prompt with a skill for the primary LLM to call."""
+    prompt = (
+        _MODE_B_SYSTEM
+        + "\n\nA helper function is ALREADY DEFINED in the kernel. Do not define it again and "
+        "do not copy its body. Call it, passing the pre-loaded `engine` and `pd` objects "
+        "themselves (never `...`), and assign the result to a variable.\n"
+        f"What it does: {skill.description}\n"
         f"```python\n{skill.code}\n```"
     )
+    if skill.example_call:
+        prompt += (
+            "\nCall it like this, changing the arguments only if the question needs it:\n"
+            f"```python\n{skill.example_call}\n```"
+        )
+    return prompt
 
 
 @app.post("/chat/spe", response_model=ChatResponse)
@@ -491,6 +508,7 @@ def chat_spe(req: SPEChatRequest):
         skill_id=skill.skill_id if skill else None,
         skill_name=skill.name if skill else None,
         skill_source=source,
+        skill_code=skill.code if skill else None,
     )
 
 

@@ -45,11 +45,14 @@ class Skill:
     success_count: int = 0
     failure_count: int = 0
     reviewed_by: str | None = None
+    # One line showing how to call the function, written with the skill.
+    example_call: str = ""
 
 
 _COLUMNS = (
     "id, name, description, code, trigger_keywords, created_at, use_count, "
-    "status, source_provider, embedding, success_count, failure_count, reviewed_by"
+    "status, source_provider, embedding, success_count, failure_count, reviewed_by, "
+    "example_call"
 )
 
 
@@ -68,6 +71,7 @@ def _to_skill(row) -> Skill:
         success_count=row.success_count,
         failure_count=row.failure_count,
         reviewed_by=row.reviewed_by,
+        example_call=row.example_call or "",
     )
 
 
@@ -96,6 +100,7 @@ def ensure_skills_table() -> None:
                 "failure_count INTEGER NOT NULL DEFAULT 0",
                 "reviewed_by VARCHAR(200)",
                 "reviewed_at TIMESTAMPTZ",
+                "example_call TEXT NOT NULL DEFAULT ''",
             ):
                 conn.execute(text(f"ALTER TABLE llm_skills ADD COLUMN IF NOT EXISTS {ddl}"))
     except Exception:
@@ -117,9 +122,9 @@ def store_skill(skill: Skill) -> Skill:
                     text("""
                         INSERT INTO llm_skills
                             (name, description, code, trigger_keywords,
-                             status, source_provider, embedding)
+                             status, source_provider, embedding, example_call)
                         VALUES (:name, :description, :code, :keywords,
-                                :status, :source_provider, :embedding)
+                                :status, :source_provider, :embedding, :example_call)
                         ON CONFLICT (name) DO NOTHING
                         RETURNING id, created_at
                     """),
@@ -131,6 +136,7 @@ def store_skill(skill: Skill) -> Skill:
                         "status": skill.status,
                         "source_provider": skill.source_provider,
                         "embedding": skill.embedding,
+                        "example_call": skill.example_call,
                     },
                 ).fetchone()
                 if row:
@@ -148,38 +154,47 @@ def reusable_statuses(require_approval: bool) -> tuple[str, ...]:
     return ("approved",) if require_approval else ("validated", "approved")
 
 
-def _keyword_overlap(skill_keywords: list[str], words: set[str]) -> int:
+def _keyword_match(skill_keywords: list[str], words: set[str]) -> tuple[int, float]:
+    """(shared words, share of the skill's keyword words found in the query)."""
     kws: set[str] = set()
     for kw in skill_keywords or []:
         kws.update(re.findall(r"\w+", kw.lower()))
-    return len(kws & words)
+    shared = len(kws & words)
+    return shared, (shared / len(kws) if kws else 0.0)
+
+
+# Without embeddings, a skill matches only when the query contains at least two of its
+# keyword words and at least 60% of them. One shared word ("patients", "count") is not
+# evidence that the skill fits.
+MIN_KEYWORD_WORDS = 2
+MIN_KEYWORD_COVERAGE = 0.6
 
 
 def rank_skills(
     skills: list[Skill],
     query: str,
     query_embedding: list[float] | None = None,
-    min_similarity: float = 0.55,
+    min_similarity: float = 0.85,
     limit: int = 3,
 ) -> list[Skill]:
     """Order skills by relevance to the query and drop the ones that do not match.
 
     With a query embedding, a skill that has an embedding is scored by cosine similarity
-    and must reach `min_similarity`. A skill without one is scored by keyword overlap,
-    so retrieval still works when no embedding provider is configured.
+    and must reach `min_similarity`. A skill without one is matched by its keywords
+    (see MIN_KEYWORD_WORDS), so retrieval still works without an embedding provider.
     """
     words = set(re.findall(r"\w+", query.lower()))
-    scored: list[tuple[float, int, Skill]] = []
+    scored: list[tuple[float, float, Skill]] = []
     for skill in skills:
-        overlap = _keyword_overlap(skill.trigger_keywords, words)
+        shared, coverage = _keyword_match(skill.trigger_keywords, words)
         if query_embedding and skill.embedding:
             similarity = cosine(query_embedding, skill.embedding)
             if similarity < min_similarity:
                 continue
-            # Similarity decides; keyword overlap and past use only break ties.
-            scored.append((1.0 + similarity, overlap, skill))
-        elif overlap > 0:
-            scored.append((overlap / (overlap + 1.0), overlap, skill))
+            # Similarity decides; keyword coverage and past use only break ties.
+            scored.append((1.0 + similarity, coverage, skill))
+        elif shared >= MIN_KEYWORD_WORDS and coverage >= MIN_KEYWORD_COVERAGE:
+            scored.append((coverage, coverage, skill))
     scored.sort(key=lambda s: (s[0], s[1], s[2].use_count), reverse=True)
     return [skill for _, _, skill in scored[:limit]]
 
@@ -189,7 +204,7 @@ def find_matching_skills(
     limit: int = 3,
     statuses: tuple[str, ...] = ("validated", "approved"),
     query_embedding: list[float] | None = None,
-    min_similarity: float = 0.55,
+    min_similarity: float = 0.85,
 ) -> list[Skill]:
     """Return up to `limit` reusable skills that match the query, best first."""
     try:
