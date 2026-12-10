@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-.PHONY: start stop restart status logs db test expire build-spe load-vocab
+.PHONY: start stop restart status logs db test expire build-spe build-spe-ohdsi load-vocab
 
 start:
 	@bash start.sh
@@ -39,6 +39,10 @@ expire:
 
 build-spe:
 	docker build -t system-b-spe:latest -f Dockerfile.spe .
+
+# SPE image with R and the OHDSI (HADES) packages. Set SPE_IMAGE=system-b-spe-ohdsi:latest to use it.
+build-spe-ohdsi:
+	docker build -t system-b-spe-ohdsi:latest -f Dockerfile.spe.ohdsi .
 
 load-vocab:
 	.venv/bin/python sql/load_vocab.py --vocab synthea/vocab/

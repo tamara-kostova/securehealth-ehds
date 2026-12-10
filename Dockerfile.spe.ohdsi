@@ -1,0 +1,66 @@
+# SPE image with the OHDSI (HADES) tool chain.
+#
+# Same JupyterLab environment as Dockerfile.spe, plus R, an R notebook kernel and the
+# OHDSI packages needed to run standard cohort definitions against a permit's
+# CDM-shaped views: DatabaseConnector, SqlRender, CirceR and CohortGenerator.
+#
+#   make build-spe-ohdsi        # docker build -f Dockerfile.spe.ohdsi -t system-b-spe-ohdsi:latest .
+#   SPE_IMAGE=system-b-spe-ohdsi:latest   # in .env, to make the provisioner use it
+FROM rocker/r-ver:4.4
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    DATABASECONNECTOR_JAR_FOLDER=/opt/jdbc
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        default-jdk python3 python3-pip python3-venv \
+        libpq-dev libxml2-dev libcurl4-openssl-dev libssl-dev libsodium-dev \
+        libzmq3-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/* \
+    && R CMD javareconf
+
+# Python side: identical to Dockerfile.spe, so the Python kernel and the copilot work the same.
+RUN python3 -m venv /opt/venv
+ENV PATH=/opt/venv/bin:$PATH
+RUN pip install --no-cache-dir \
+    jupyterlab==4.* \
+    pandas \
+    "sqlalchemy>=2.0,<2.1" \
+    psycopg2-binary \
+    ipykernel \
+    requests
+
+# R side: OHDSI packages (CRAN first, the OHDSI r-universe for anything not on CRAN),
+# the PostgreSQL JDBC driver, and the R kernel for JupyterLab.
+# rocker pins CRAN to a dated snapshot; the OHDSI packages need current dependencies
+# (for example dbplyr), so these layers use the latest Posit Package Manager binaries.
+# Split into steps so an interrupted build resumes from the last finished one.
+ENV SPE_R_REPOS='options(repos = c(CRAN = "https://packagemanager.posit.co/cran/__linux__/noble/latest", OHDSI = "https://ohdsi.r-universe.dev"))'
+RUN R -q -e "eval(parse(text = Sys.getenv('SPE_R_REPOS'))); install.packages(c('rJava', 'jsonlite', 'IRkernel', 'SqlRender')); for (p in c('rJava', 'IRkernel', 'SqlRender')) if (!requireNamespace(p, quietly = TRUE)) stop('package not installed: ', p)"
+RUN R -q -e "eval(parse(text = Sys.getenv('SPE_R_REPOS'))); install.packages('DatabaseConnector'); if (!requireNamespace('DatabaseConnector', quietly = TRUE)) stop('package not installed: DatabaseConnector')"
+RUN R -q -e "eval(parse(text = Sys.getenv('SPE_R_REPOS'))); install.packages(c('CirceR', 'CohortGenerator')); for (p in c('CirceR', 'CohortGenerator')) if (!requireNamespace(p, quietly = TRUE)) stop('package not installed: ', p)"
+RUN mkdir -p /opt/jdbc \
+    && R -q -e 'DatabaseConnector::downloadJdbcDrivers("postgresql", pathToDriver = "/opt/jdbc")' \
+    && R -q -e 'IRkernel::installspec(user = FALSE)'
+
+# Audit hook: log every notebook save to stdout (captured by Docker as container logs)
+COPY spe_jupyter_config.py /root/.jupyter/jupyter_server_config.py
+
+# IPython startup: auto-defines engine, available_views, and ask_assistant() on every kernel start
+RUN mkdir -p /root/.ipython/profile_default/startup
+COPY spe_startup.py /root/.ipython/profile_default/startup/00-spe-init.py
+
+# R helpers: connect to the permit's CDM views and generate cohorts
+COPY spe_ohdsi.R /opt/spe/spe_ohdsi.R
+RUN echo 'if (file.exists("/opt/spe/spe_ohdsi.R")) source("/opt/spe/spe_ohdsi.R")' >> /usr/local/lib/R/etc/Rprofile.site
+
+COPY spe_starter.ipynb /home/jovyan/starter.ipynb
+
+WORKDIR /home/jovyan
+
+CMD jupyter lab \
+    --ip=0.0.0.0 \
+    --port=8888 \
+    --no-browser \
+    --allow-root \
+    --IdentityProvider.token="${JUPYTER_TOKEN}" \
+    --ServerApp.allow_origin='*'

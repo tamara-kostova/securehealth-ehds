@@ -20,6 +20,7 @@ from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).parent.parent.parent / ".env")
 
+from apps.spe_provisioner.projection import cdm_schema_name, results_schema_name
 from shared.audit import log_event
 
 client = docker.from_env()
@@ -82,6 +83,9 @@ def provision(permit_id: str, db_user: str, db_password: str) -> dict:
         environment={
             "DATABASE_URL": db_url,
             "PERMIT_ID": permit_id,
+            # Present for pseudonymized permits; OHDSI tools point at these schemas.
+            "CDM_SCHEMA": cdm_schema_name(permit_id),
+            "RESULTS_SCHEMA": results_schema_name(permit_id),
             "JUPYTER_TOKEN": token,
             "LLM_GATEWAY_URL": os.getenv("LLM_GATEWAY_URL", "http://host.docker.internal:8006"),
         },

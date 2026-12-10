@@ -149,6 +149,35 @@ PERMIT_ID=<id> DATABASE_URL=<SPE user URL> LLM_GATEWAY_URL=http://localhost:8006
 
 It writes per-question rows and a summary with success rates, Wilson intervals and a paired McNemar test.
 
+## OHDSI Tools Under a Permit
+
+A pseudonymized permit also gets its data shaped as the OMOP CDM, so standard OHDSI packages run inside the SPE without modification:
+
+| Schema | Contents | Access |
+|---|---|---|
+| `permit_<id>` | The simple views `conditions`, `drugs`, `measurements` (used by the copilot) | read |
+| `permit_<id>_cdm` | `person`, `observation_period`, `condition_occurrence`, `drug_exposure`, `measurement` and the vocabulary tables, limited to the permit's domains, persons, concepts and time window | read |
+| `permit_<id>_results` | Empty; for cohort tables and other intermediate results | read and write |
+
+In the CDM views `person_id` is an integer pseudonym derived from the same salted hash as the text `pseudo_id`, and month/day of birth, location, provider, visit and source-value columns are NULL. `observation_period` is derived from the permitted events only. Anonymized permits have no CDM schema, because OHDSI tools need to link a person's records.
+
+Build the SPE image that contains R and the OHDSI packages (DatabaseConnector, SqlRender, CirceR, CohortGenerator), and tell the provisioner to use it:
+
+```bash
+make build-spe-ohdsi
+# in .env
+SPE_IMAGE=system-b-spe-ohdsi:latest
+```
+
+In an R notebook in the SPE, generate a cohort from a definition exported from ATLAS (a Circe JSON expression; `examples/ohdsi/cohort_condition.json` is a small one):
+
+```r
+cohort <- spe_generate_cohort("cohort_condition.json", cohort_id = 1, name = "Viral sinusitis")
+spe_cohort_counts()
+```
+
+`spe_connect()` returns a DatabaseConnector connection, and `spe_cdm_schema()` / `spe_results_schema()` give the schema names to pass to any other OHDSI package. Cohort counts are aggregates, but like every other output they leave the SPE only through the airlock.
+
 ## Web Frontend Routes
 
 | Route | Description |
@@ -214,7 +243,9 @@ python sql/load_vocab.py --vocab synthea/vocab/
 python sql/load_vocab.py --remap   # fix concept_ids in clinical tables
 ```
 
-The `--remap` step maps raw SNOMED/RxNorm/LOINC codes stored by the Synthea ETL to proper OMOP standard concept IDs. Run it once after the initial vocab load.
+The `--remap` step maps the SNOMED, RxNorm and LOINC codes stored by the Synthea ETL to OMOP standard concept IDs, following ATHENA's "Maps to" relationship for codes that are not standard themselves. A code with no standard concept becomes 0. Run it once after the vocabulary load; it refuses to run twice.
+
+The vocabulary load uses PostgreSQL `COPY` and takes a few minutes for a standard bundle. Once ATHENA is loaded, re-running `synthea_to_omop.py` reloads the clinical tables and leaves the vocabulary in place; run `--remap` again afterwards.
 
 ## Tests
 
@@ -231,7 +262,7 @@ Key test files for thesis evaluation:
 | `test_state_machine.py` | Only legal permit transitions are allowed; every transition is audited |
 | `test_airlock_checks.py` | Airlock catches exfiltration attempts; blocked submissions cannot be approved |
 | `test_llm_guardrails.py` | PII in prompt is rejected; concept IDs must come from tools |
-| `test_projection.py` | Patient subquery is scoped to permitted domains; teardown drops schema and user |
+| `test_projection.py` | Patient subquery is scoped to permitted domains; the CDM-shaped views apply the same filters and hide identifiers; the user can write only to the results schema; teardown drops every schema and the user |
 | `test_skill_synthesis.py` | A failing primary model escalates to skill synthesis; stored skills are reused |
 | `test_skill_pipeline.py` | Unsafe skills are refused; skills are validated by a real run before reuse; the notebook helper and the evaluation harness work |
 

@@ -26,6 +26,8 @@ Maps each implemented EHDS article to the exact file and line in System B.
 | **Art. 68** | Public register of granted permits | `apps/permit_service/routers/permits.py` | 120 | `GET /permits/register` — public endpoint |
 | **Art. 68** | Data minimisation — permit-scoped views | `apps/spe_provisioner/projection.py` | 56 | `create_projection()` — per-permit Postgres schema with domain-scoped patient subquery |
 | **Art. 68** | Data minimisation — dedicated DB user | `apps/spe_provisioner/projection.py` | 100 | `CREATE USER` with SELECT on permit schema only |
+| **Art. 68** | Data minimisation — CDM-shaped views for OHDSI tools | `apps/spe_provisioner/projection.py` | `cdm_statements()` | Same row filters as the simple views; integer pseudonym; birth month/day, location, provider, visit and source values NULL |
+| **Art. 68** | Writable area confined to one schema | `apps/spe_provisioner/projection.py` | `cdm_statements()` | `GRANT USAGE, CREATE` on `permit_<id>_results` only |
 | **Art. 68** | SPE isolation — no internet egress | `apps/spe_provisioner/provisioner.py` | 58 | Internal Docker network (`--internal`) |
 | **Art. 68** | SPE teardown on permit expiry | `apps/spe_provisioner/provisioner.py` | 116 | `teardown()` — stops container, removes network |
 | **Art. 68** | SPE teardown on permit expiry | `apps/spe_provisioner/projection.py` | 143 | `teardown_projection()` — drops schema and DB user |

@@ -7,7 +7,9 @@ from unittest.mock import MagicMock, patch
 
 from apps.permit_service.models import PermitDB
 from apps.spe_provisioner.projection import (
+    cdm_schema_name,
     create_projection,
+    results_schema_name,
     schema_name,
     teardown_projection,
     user_name,
@@ -132,3 +134,132 @@ def test_teardown_drops_schema_and_user():
     sql = _get_executed_sql(db)
     assert "DROP SCHEMA IF EXISTS permit_aaaabbbbccccddddeeee" in sql
     assert "DROP USER" in sql
+
+
+# CDM-shaped projection for OHDSI tools
+
+CDM = "permit_aaaabbbbccccddddeeee_cdm"
+RESULTS = "permit_aaaabbbbccccddddeeee_results"
+
+
+def _statements(db) -> list[str]:
+    return [str(c[0][0]) for c in db.execute.call_args_list]
+
+
+def _view(db, name: str) -> str:
+    """The CREATE VIEW statement for one view of the CDM schema."""
+    matches = [s for s in _statements(db) if f"VIEW {CDM}.{name} AS" in s]
+    assert len(matches) == 1, f"expected one view {name}, found {len(matches)}"
+    return matches[0]
+
+
+def _pseudonymized(domains=None, concept_ids=None):
+    db = make_db()
+    with patch("apps.spe_provisioner.projection._random_password", return_value="testpw"):
+        create_projection(
+            make_permit(fmt="pseudonymized", domains=domains, concept_ids=concept_ids),
+            db,
+            "testsalt",
+        )
+    return db
+
+
+def test_cdm_schema_names():
+    pid = "aaaabbbb-cccc-dddd-eeee-ffffgggghhhh"
+    assert cdm_schema_name(pid) == CDM
+    assert results_schema_name(pid) == RESULTS
+
+
+def test_anonymized_permit_gets_no_cdm_schema():
+    db = make_db()
+    with patch("apps.spe_provisioner.projection._random_password", return_value="testpw"):
+        create_projection(make_permit(fmt="anonymized"), db, "testsalt")
+    sql = _get_executed_sql(db)
+    assert CDM not in sql
+    assert RESULTS not in sql
+
+
+def test_pseudonymized_permit_gets_cdm_and_results_schemas():
+    sql = _get_executed_sql(_pseudonymized())
+    assert f"CREATE SCHEMA IF NOT EXISTS {CDM}" in sql
+    assert f"CREATE SCHEMA IF NOT EXISTS {RESULTS}" in sql
+
+
+def test_cdm_person_id_is_a_salted_integer_pseudonym_everywhere():
+    db = _pseudonymized()
+    pseudonym = "('x' || substr(md5(person_id::text || 'testsalt'), 1, 15))::bit(60)::bigint"
+    for view in ("person", "condition_occurrence", "drug_exposure"):
+        assert f"{pseudonym} AS person_id" in _view(db, view)
+
+
+def test_cdm_person_hides_birth_date_location_and_source_values():
+    person = _view(_pseudonymized(), "person")
+    for hidden in (
+        "NULL::integer AS month_of_birth",
+        "NULL::integer AS day_of_birth",
+        "NULL::timestamp AS birth_datetime",
+        "NULL::integer AS location_id",
+        "NULL::varchar(50) AS person_source_value",
+    ):
+        assert hidden in person
+    assert "year_of_birth" in person
+
+
+def test_cdm_domain_views_hide_provider_visit_and_source_values():
+    condition = _view(_pseudonymized(), "condition_occurrence")
+    assert "NULL::integer AS provider_id" in condition
+    assert "NULL::integer AS visit_occurrence_id" in condition
+    assert "NULL::varchar(50) AS condition_source_value" in condition
+    assert "condition_source_concept_id" in condition  # concept ids are kept
+
+
+def test_cdm_only_has_tables_for_permitted_domains():
+    db = _pseudonymized(domains=["Condition"])
+    sql = _get_executed_sql(db)
+    assert f"VIEW {CDM}.condition_occurrence AS" in sql
+    assert f"VIEW {CDM}.drug_exposure AS" not in sql
+    assert f"VIEW {CDM}.measurement AS" not in sql
+
+
+def test_cdm_views_apply_the_permit_filters():
+    db = _pseudonymized(domains=["Condition"], concept_ids=[201826])
+    condition = _view(db, "condition_occurrence")
+    assert "BETWEEN '2020-01-01' AND '2024-12-31'" in condition
+    assert "ancestor_concept_id IN (201826)" in condition  # concept filter on rows
+    # persons are limited to the permit's cohort in both the event and the person view
+    assert (
+        "WHERE person_id IN (SELECT DISTINCT person_id FROM cdm.condition_occurrence" in condition
+    )
+    assert "WHERE person_id IN (SELECT DISTINCT person_id FROM cdm.condition_occurrence" in _view(
+        db, "person"
+    )
+
+
+def test_observation_period_is_derived_from_permitted_events_only():
+    period = _view(_pseudonymized(domains=["Condition"]), "observation_period")
+    assert f"FROM {CDM}.condition_occurrence" in period
+    assert "drug_exposure" not in period
+    assert "MIN(event_date)" in period and "MAX(event_date)" in period
+
+
+def test_vocabulary_is_readable_in_the_cdm_schema():
+    sql = _get_executed_sql(_pseudonymized())
+    for table in ("concept", "concept_ancestor", "concept_relationship"):
+        assert f"VIEW {CDM}.{table} AS SELECT * FROM cdm.{table}" in sql
+
+
+def test_user_can_only_write_to_the_results_schema():
+    statements = _statements(_pseudonymized())
+    grants = [s for s in statements if s.startswith("GRANT")]
+    assert f"GRANT USAGE, CREATE ON SCHEMA {RESULTS} TO spe_aaaabbbbccccddddeeee" in grants
+    assert f"GRANT SELECT ON ALL TABLES IN SCHEMA {CDM} TO spe_aaaabbbbccccddddeeee" in grants
+    create_grants = [g for g in grants if "CREATE" in g]
+    assert create_grants == [f"GRANT USAGE, CREATE ON SCHEMA {RESULTS} TO spe_aaaabbbbccccddddeeee"]
+
+
+def test_teardown_drops_the_cdm_and_results_schemas_too():
+    db = make_db()
+    teardown_projection("aaaabbbb-cccc-dddd-eeee-ffffgggghhhh", db)
+    sql = _get_executed_sql(db)
+    assert f"DROP SCHEMA IF EXISTS {CDM} CASCADE" in sql
+    assert f"DROP SCHEMA IF EXISTS {RESULTS} CASCADE" in sql

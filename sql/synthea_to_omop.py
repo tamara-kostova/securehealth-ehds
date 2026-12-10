@@ -201,7 +201,11 @@ def transform_observations(df: pd.DataFrame, id_map: dict, enc_map: dict) -> pd.
     out["measurement_date"] = pd.to_datetime(df_num["DATE"]).dt.date
     out["measurement_type_concept_id"] = MEAS_TYPE_EHR
     out["visit_occurrence_id"] = df_num["ENCOUNTER"].map(enc_map)
-    out["measurement_source_value"] = df_num["DESCRIPTION"].str[:50]
+    # The source code itself (a LOINC code such as "8302-2"), as OMOP expects in a
+    # *_source_value column. LOINC codes are not integers, so the code cannot go into
+    # measurement_concept_id the way SNOMED and RxNorm codes do; load_vocab.py --remap
+    # resolves it to a concept from this column.
+    out["measurement_source_value"] = df_num["CODE"].astype(str).str[:50]
     out["value_as_number"] = df_num["_value"]
     out["unit_source_value"] = df_num.get("UNITS", pd.Series(dtype=str))
     out["measurement_concept_id"] = df_num["CODE"].apply(_safe_int)
@@ -273,6 +277,21 @@ def read_csv(base: Path, name: str) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 
+def athena_vocabulary_loaded(engine) -> bool:
+    """True when the concept table holds a real vocabulary, not this script's stand-in.
+
+    load_vocab.py leaves a marker; the row count covers databases loaded before it did.
+    """
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE IF NOT EXISTS cdm.etl_state (key text PRIMARY KEY)"))
+        marked = conn.execute(
+            text("SELECT 1 FROM cdm.etl_state WHERE key = 'athena_vocabulary'")
+        ).first()
+        if marked:
+            return True
+        return conn.execute(text("SELECT COUNT(*) FROM cdm.concept")).scalar() > 100_000
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--csv", required=True, metavar="DIR", help="Synthea output/csv/ directory")
@@ -307,15 +326,27 @@ def main():
     ancestors_df = pd.DataFrame(make_concept_ancestor())
 
     print("\nLoading into Postgres:")
-    load(engine, "concept", concepts_df)
-    load(engine, "concept_ancestor", ancestors_df)
+    if athena_vocabulary_loaded(engine):
+        # The minimal concept tables built above only stand in for a real vocabulary.
+        # Loading them would wipe the ATHENA vocabulary that is already there.
+        print("  concept, concept_ancestor      kept (ATHENA vocabulary is loaded)")
+    else:
+        load(engine, "concept", concepts_df)
+        load(engine, "concept_ancestor", ancestors_df)
     load(engine, "person", persons)
     load(engine, "visit_occurrence", visits)
     load(engine, "condition_occurrence", conditions)
     load(engine, "drug_exposure", drugs)
     load(engine, "measurement", measurements)
 
-    print("\nDone. Save these for your thesis evaluation chapter:")
+    # The clinical tables hold raw source codes again, so the remap has to run again.
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE IF NOT EXISTS cdm.etl_state (key text PRIMARY KEY)"))
+        conn.execute(text("DELETE FROM cdm.etl_state WHERE key = 'concepts_remapped'"))
+    if athena_vocabulary_loaded(engine):
+        print("\nNext: python sql/load_vocab.py --remap   (maps the codes to OMOP concepts)")
+
+    print("\nDone. Row counts:")
     with engine.connect() as conn:
         for t in ["person", "condition_occurrence", "drug_exposure", "measurement"]:
             n = conn.execute(text(f"SELECT COUNT(*) FROM cdm.{t}")).scalar()
