@@ -293,3 +293,23 @@ def test_summary_compares_arms_on_shared_questions_and_counts_skill_use():
     assert summary["skill_use"]["skills"] == [
         {"skill_id": "3", "uses": 2, "solved": 2, "sources": ["cached"], "correct": 1}
     ]
+
+
+def test_the_generated_code_is_recorded_for_a_hand_check(tmp_path):
+    def ask(question, use_skills):
+        print("7")
+        namespace = {"engine": object(), "df": PER_YEAR, "total": 7}
+        return {
+            "ok": True,
+            "attempts": 1,
+            "code": "total = 7",
+            "namespace": namespace,
+            "before": {"engine"},
+        }
+
+    run_arm("skills", [{"id": "q", "question": "a"}], ask, rows_path=tmp_path / "rows.csv")
+    (line,) = (tmp_path / "skill_eval_code.jsonl").read_text().splitlines()
+    entry = json.loads(line)
+    assert entry["code"] == "total = 7"
+    assert set(entry["answer"]) == {"df", "total"}
+    assert entry["printed"] == "7\n"

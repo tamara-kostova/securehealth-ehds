@@ -23,7 +23,8 @@ question and not only whether it is found again for the same one.
                      real SPE it would have to come from the researcher.
 
 A question counts as solved when the generated code runs without an error and its
-result does not carry a person identifier. A solved question is also checked for
+result does not carry a person identifier. A database statement that runs longer than
+--statement-timeout (60 seconds) is ended by the database and counts as an error. A solved question is also checked for
 correctness: each question has `reference_sql`, run as the permit's user on the same
 views, and the answer the code produced (a variable it defined, or for short answers its
 printed output) must match it (see evaluation/correctness.py, and check_references.py
@@ -305,6 +306,39 @@ def _guarded(call, timeout_s: int, printed: io.StringIO) -> dict:
         signal.alarm(0)
 
 
+def answer_preview(result: dict, limit: int = 400) -> dict[str, str]:
+    """The tables and single values the generated code left behind, shortened for reading."""
+    before = result.get("before", set())
+    preview = {}
+    for name, value in result.get("namespace", {}).items():
+        if name in before or name.startswith("_") or callable(value):
+            continue
+        kind = type(value).__name__
+        if kind in ("DataFrame", "Series"):
+            preview[name] = f"{kind}{value.shape}\n{value.head(5).to_string()}"[:limit]
+        elif isinstance(value, (int, float, str, list, tuple)) or hasattr(value, "item"):
+            preview[name] = repr(value)[:limit]
+    return preview
+
+
+def _record_code(path: Path, row: dict, result: dict, printed: str, first_code: str | None):
+    """Append what was run for one question, so a verdict can be checked by hand."""
+    entry = {
+        "arm": row["arm"],
+        "question_id": row["question_id"],
+        "ok": row["ok"],
+        "correct": row["correct"],
+        "skill_id": row["skill_id"],
+        "code": result.get("code"),
+        "code_before_feedback": first_code,
+        "answer": answer_preview(result),
+        "printed": printed[:600],
+        "error": result.get("error"),
+    }
+    with open(path, "a") as fh:
+        fh.write(json.dumps(entry, default=str) + "\n")
+
+
 def run_arm(
     arm: str,
     questions: list[dict],
@@ -322,7 +356,8 @@ def run_arm(
 
     With `rows_path`, each row is appended to that CSV as soon as it is known, and
     questions listed in `done` (as (arm, question_id)) are skipped, so an interrupted
-    run can be resumed.
+    run can be resumed. The generated code and a preview of its answer go to
+    skill_eval_code.jsonl next to it.
 
     With `judge(item, result, stdout)`, a solved question is checked for correctness:
     the judge returns where it found a correct answer ("variable" or "output"), or ""
@@ -355,10 +390,12 @@ def run_arm(
             return verdict if isinstance(verdict, tuple) else (verdict, None)
 
         correct, match_source, in_order, feedback = None, "", None, False
+        first_code = None
         if judge is not None:
             match_source, in_order = _judge(result, printed)
             if ok and not match_source and settings.get("feedback") and report_wrong:
                 feedback = True
+                first_code = result.get("code")
                 printed = io.StringIO()
                 first_skill = (result.get("skill_id"), result.get("skill_source"))
                 result = _guarded(
@@ -397,6 +434,13 @@ def run_arm(
                 if new_file:
                     writer.writeheader()
                 writer.writerow({k: ("" if v is None else v) for k, v in row.items()})
+            _record_code(
+                rows_path.with_name("skill_eval_code.jsonl"),
+                row,
+                result,
+                printed.getvalue(),
+                first_code,
+            )
         status = "ok" if row["ok"] else "FAILED"
         if row["ok"] and correct is not None:
             status += ", correct" if correct else ", WRONG"
@@ -421,6 +465,12 @@ def main() -> None:
     parser.add_argument("--max-retries", type=int, default=1)
     parser.add_argument("--timeout", type=int, default=300, help="seconds per question")
     parser.add_argument(
+        "--statement-timeout",
+        type=int,
+        default=60,
+        help="seconds one database statement of the generated code may run",
+    )
+    parser.add_argument(
         "--store-url",
         default=os.environ.get("SKILL_STORE_URL"),
         help="the gateway's database, to empty, save and restore the skill store "
@@ -431,7 +481,7 @@ def main() -> None:
     # Importing spe_startup connects to DATABASE_URL and reads the permit's views,
     # exactly as a notebook kernel does.
     import pandas as pd
-    from sqlalchemy import text
+    from sqlalchemy import event, text
 
     import spe_startup as spe
     from evaluation import skill_store
@@ -446,6 +496,18 @@ def main() -> None:
             f"The arms {', '.join(needs_store)} reset the skill store. Give the gateway's "
             "database with --store-url or SKILL_STORE_URL."
         )
+
+    # Generated code sometimes joins every view to every other and never finishes. The
+    # per-question alarm cannot interrupt a query that is waiting on the database, so the
+    # database ends it, and the code fails like any other code that raises an error.
+    @event.listens_for(spe.engine, "connect")
+    def _limit_statements(dbapi_connection, _record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute(f"SET statement_timeout = {int(args.statement_timeout) * 1000}")
+        cursor.close()
+        dbapi_connection.commit()
+
+    spe.engine.dispose()  # connections opened before the listener was added
 
     def new_namespace() -> dict:
         return {
