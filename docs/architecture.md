@@ -81,7 +81,9 @@ postgres (port 5433)
 ├── permit_<id> schema  — Per-permit views (created on grant, dropped on expiry)
 │   ├── conditions      view (filtered condition_occurrence)
 │   ├── drugs           view (filtered drug_exposure)
-│   └── measurements    view (filtered measurement)
+│   ├── measurements    view (filtered measurement)
+│   ├── visits          view (filtered visit_occurrence: visit type and dates)
+│   └── persons         view (sex and year of birth of the permitted patients)
 ├── permit_<id>_cdm     — CDM-shaped views for OHDSI tools (pseudonymized permits only)
 └── permit_<id>_results — the only schema the permit's user can write to
 ```

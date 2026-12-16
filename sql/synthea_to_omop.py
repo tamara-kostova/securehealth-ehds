@@ -22,7 +22,20 @@ load_dotenv(Path(__file__).parent.parent / ".env")
 # ---------------------------------------------------------------------------
 # Standard OMOP type concept IDs
 # ---------------------------------------------------------------------------
-VISIT_TYPE_EHR = 9202  # Outpatient Visit
+# Synthea's encounter class decides the visit concept. Inpatient, emergency and urgent
+# care follow the grouping of OHDSI's own Synthea ETL; home, nursing facility and hospice
+# go to the closest standard visit concept. A class that is not listed (ambulatory,
+# wellness, outpatient, virtual) is an outpatient visit.
+VISIT_OUTPATIENT = 9202
+VISIT_CONCEPTS = {
+    "inpatient": (9201, "Inpatient Visit"),
+    "emergency": (9203, "Emergency Room Visit"),
+    "urgentcare": (9203, "Emergency Room Visit"),
+    "home": (581476, "Home Visit"),
+    "snf": (42898160, "Non-hospital institution Visit"),
+    "hospice": (42898160, "Non-hospital institution Visit"),
+}
+VISIT_TYPE_EHR = 32817  # type concept "EHR": where the record comes from
 CONDITION_TYPE_EHR = 32020  # EHR encounter diagnosis
 DRUG_TYPE_RX = 38000177
 MEAS_TYPE_EHR = 5001
@@ -122,7 +135,12 @@ def transform_visits(df: pd.DataFrame, id_map: dict) -> pd.DataFrame:
     out = pd.DataFrame()
     out["visit_occurrence_id"] = range(1, len(df) + 1)
     out["person_id"] = df["PATIENT"].map(id_map)
-    out["visit_concept_id"] = VISIT_TYPE_EHR
+    classes = df.get("ENCOUNTERCLASS", pd.Series("", index=df.index)).fillna("").str.lower()
+    out["visit_concept_id"] = (
+        classes.map({k: v[0] for k, v in VISIT_CONCEPTS.items()})
+        .fillna(VISIT_OUTPATIENT)
+        .astype(int)
+    )
     out["visit_start_date"] = pd.to_datetime(df["START"]).dt.date
     out["visit_end_date"] = pd.to_datetime(df["STOP"]).dt.date
     out["visit_type_concept_id"] = VISIT_TYPE_EHR
@@ -132,7 +150,10 @@ def transform_visits(df: pd.DataFrame, id_map: dict) -> pd.DataFrame:
 
     # Build encounter_id → visit_occurrence_id lookup
     enc_map = dict(zip(df["Id"], out["visit_occurrence_id"]))
-    _register_concept(VISIT_TYPE_EHR, "Outpatient Visit", "Visit", "Visit", "Visit")
+    _register_concept(VISIT_OUTPATIENT, "Outpatient Visit", "Visit", "Visit", "Visit")
+    for cid, name in set(VISIT_CONCEPTS.values()):
+        _register_concept(cid, name, "Visit", "Visit", "Visit")
+    _register_concept(VISIT_TYPE_EHR, "EHR", "Type Concept", "Type Concept", "Type Concept")
     return out, enc_map
 
 

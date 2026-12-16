@@ -46,7 +46,7 @@ def main() -> None:
             permit_id=PERMIT_ID,
             format="pseudonymized",
             data_scope={
-                "domains": ["Condition", "Drug", "Measurement"],
+                "domains": ["Condition", "Drug", "Measurement", "Visit", "Person"],
                 "concept_ids": [],
                 "time_window_from": "1900-01-01",
                 "time_window_until": "2100-01-01",

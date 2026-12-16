@@ -13,8 +13,14 @@ PERMIT_TRANSITIONS: dict[str, list[str]] = {
 }
 
 
+# The data domains a permit can cover. Condition, Drug, Measurement and Visit are event
+# tables; Person is demographics (sex and year of birth) of the permitted patients.
+PermitDomain = Literal["Condition", "Drug", "Measurement", "Visit", "Person"]
+PERMIT_DOMAINS: tuple[str, ...] = ("Condition", "Drug", "Measurement", "Visit", "Person")
+
+
 class DataScope(BaseModel):
-    domains: list[str]
+    domains: list[PermitDomain] = Field(min_length=1)
     concept_ids: list[int]
     time_window_from: date
     time_window_until: date
