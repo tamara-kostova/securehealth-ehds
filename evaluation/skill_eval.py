@@ -10,8 +10,10 @@ once with the error message. It does this in three arms, on the same questions:
     skills_warm  skills on, second pass: skills stored in the cold pass are reused
 
 A question counts as solved when the generated code runs without an error and its
-result does not carry a person identifier. This checks that the code runs, not that
-the answer is correct.
+result does not carry a person identifier. A solved question is also checked for
+correctness: each question in questions.json has `reference_sql`, run as the permit's
+user on the same views, and the answer the code produced (a variable it defined, or for
+short answers its printed output) must match it (see evaluation/correctness.py).
 
 Run it where a notebook would run, with the permit's own database user:
 
@@ -76,12 +78,25 @@ def summarise(rows: list[dict]) -> dict:
             "solved": solved,
             "rate": round(solved / n, 3) if n else 0.0,
             "ci95": [round(low, 3), round(high, 3)],
+            "solved_first_attempt": sum(
+                1 for r in results.values() if r["ok"] and r["attempts"] == 1
+            ),
             "mean_attempts": round(sum(r["attempts"] for r in results.values()) / n, 2) if n else 0,
             "skills_synthesized": sum(
                 1 for r in results.values() if r["skill_source"] == "synthesized"
             ),
             "skills_reused": sum(1 for r in results.values() if r["skill_source"] == "cached"),
         }
+        if _judged(results.values()):
+            correct = sum(1 for r in results.values() if r["correct"])
+            c_low, c_high = wilson(correct, n)
+            summary["arms"][arm].update(
+                {
+                    "correct": correct,
+                    "correct_rate": round(correct / n, 3) if n else 0.0,
+                    "correct_ci95": [round(c_low, 3), round(c_high, 3)],
+                }
+            )
 
     base = by_arm.get("no_skills", {})
     for arm in ("skills_cold", "skills_warm"):
@@ -91,13 +106,30 @@ def summarise(rows: list[dict]) -> dict:
             continue
         only_skills = sum(1 for q in shared if other[q]["ok"] and not base[q]["ok"])
         only_base = sum(1 for q in shared if base[q]["ok"] and not other[q]["ok"])
-        summary["comparisons"][f"{arm}_vs_no_skills"] = {
+        comparison = {
             "n_paired": len(shared),
             "solved_only_with_skills": only_skills,
             "solved_only_without_skills": only_base,
             "mcnemar_exact_p": round(mcnemar_exact(only_skills, only_base), 4),
         }
+        if _judged(base[q] for q in shared) and _judged(other[q] for q in shared):
+            c_skills = sum(1 for q in shared if other[q]["correct"] and not base[q]["correct"])
+            c_base = sum(1 for q in shared if base[q]["correct"] and not other[q]["correct"])
+            comparison.update(
+                {
+                    "correct_only_with_skills": c_skills,
+                    "correct_only_without_skills": c_base,
+                    "correct_mcnemar_exact_p": round(mcnemar_exact(c_skills, c_base), 4),
+                }
+            )
+        summary["comparisons"][f"{arm}_vs_no_skills"] = comparison
     return summary
+
+
+def _judged(rows) -> bool:
+    """True when every row was checked for correctness (older rows were not)."""
+    rows = list(rows)
+    return bool(rows) and all(r.get("correct") is not None for r in rows)
 
 
 # ── Running ───────────────────────────────────────────────────────────────────
@@ -111,7 +143,17 @@ def _raise_timeout(signum, frame):
     raise _Timeout()
 
 
-FIELDS = ["arm", "question_id", "ok", "attempts", "skill_source", "skill_id", "error"]
+FIELDS = [
+    "arm",
+    "question_id",
+    "ok",
+    "correct",
+    "match_source",
+    "attempts",
+    "skill_source",
+    "skill_id",
+    "error",
+]
 
 
 def load_rows(path: Path) -> list[dict]:
@@ -123,6 +165,10 @@ def load_rows(path: Path) -> list[dict]:
     for row in rows:
         row["ok"] = row["ok"] == "True"
         row["attempts"] = int(row["attempts"] or 0)
+        # Rows written before correctness was checked have no "correct" value.
+        correct = row.get("correct")
+        row["correct"] = None if correct in (None, "") else correct == "True"
+        row["match_source"] = row.get("match_source") or ""
     return rows
 
 
@@ -133,11 +179,16 @@ def run_arm(
     timeout_s: int = 300,
     rows_path: Path | None = None,
     done: set | None = None,
+    judge=None,
 ) -> list[dict]:
     """Run every question in one arm.
 
     `ask(question, use_skills)` must return the dict that spe_startup.run_assistant
     returns. It is a parameter so the loop can be tested without a gateway.
+
+    With `judge(item, result, stdout)`, a solved question is checked for correctness:
+    the judge returns where it found a correct answer ("variable" or "output"), or ""
+    when it found none. Without a judge, `correct` is left empty.
 
     With `rows_path`, each row is appended to that CSV as soon as it is known, and
     questions listed in `done` (as (arm, question_id)) are skipped, so an interrupted
@@ -150,9 +201,11 @@ def run_arm(
             continue
         signal.signal(signal.SIGALRM, _raise_timeout)
         signal.alarm(timeout_s)
+        printed = io.StringIO()
         try:
-            # The generated code often prints whole tables; keep them out of the log.
-            with contextlib.redirect_stdout(io.StringIO()):
+            # The generated code often prints whole tables; keep them out of the log,
+            # but keep them for the judge, which may find a short answer there.
+            with contextlib.redirect_stdout(printed):
                 result = ask(item["question"], use_skills)
         except _Timeout:
             result = {"ok": False, "attempts": 0, "error": f"timed out after {timeout_s}s"}
@@ -160,10 +213,22 @@ def run_arm(
             result = {"ok": False, "attempts": 0, "error": f"{type(exc).__name__}: {exc}"}
         finally:
             signal.alarm(0)
+        ok = bool(result.get("ok"))
+        correct, match_source = None, ""
+        if judge is not None:
+            match_source = ""
+            if ok:
+                try:
+                    match_source = judge(item, result, printed.getvalue())
+                except Exception as exc:  # a judging bug must not stop the run
+                    print(f"[{arm}] {item['id']}: judge failed: {exc}", flush=True)
+            correct = bool(match_source)
         row = {
             "arm": arm,
             "question_id": item["id"],
-            "ok": bool(result.get("ok")),
+            "ok": ok,
+            "correct": correct,
+            "match_source": match_source,
             "attempts": int(result.get("attempts") or 0),
             "skill_source": result.get("skill_source") or "",
             "skill_id": result.get("skill_id") or "",
@@ -178,7 +243,10 @@ def run_arm(
                 if new_file:
                     writer.writeheader()
                 writer.writerow(row)
-        print(f"[{arm}] {item['id']}: {'ok' if row['ok'] else 'FAILED'}", flush=True)
+        status = "ok" if row["ok"] else "FAILED"
+        if row["ok"] and correct is not None:
+            status += ", correct" if correct else ", WRONG"
+        print(f"[{arm}] {item['id']}: {status}", flush=True)
     return rows
 
 
@@ -204,6 +272,8 @@ def main() -> None:
     from sqlalchemy import text
 
     import spe_startup as spe
+    from evaluation.correctness import judge as judge_answer
+    from evaluation.correctness import reference_frames
 
     if not spe.available_views:
         raise SystemExit("No views visible. Set DATABASE_URL to the permit's SPE user.")
@@ -215,11 +285,23 @@ def main() -> None:
             "text": text,
             "available_views": list(spe.available_views),
         }
-        return spe.run_assistant(
+        before = set(namespace)
+        result = spe.run_assistant(
             question, use_skills=use_skills, max_retries=args.max_retries, namespace=namespace
         )
+        return {**result, "namespace": namespace, "before": before}
 
     questions = json.loads(Path(args.questions).read_text())
+    # The reference answers, computed once with the permit's own user and views.
+    with spe.engine.connect() as conn:
+        references = {item["id"]: reference_frames(conn, item) for item in questions}
+
+    def judge(item: dict, result: dict, stdout: str) -> str:
+        refs = references.get(item["id"])
+        if not refs:
+            return ""
+        return judge_answer(refs, result.get("namespace", {}), result.get("before", set()), stdout)
+
     out_dir = Path(args.out)
     rows_path = out_dir / "skill_eval_rows.csv"
     rows = load_rows(rows_path)  # resume: rows from an interrupted run are kept
@@ -227,7 +309,15 @@ def main() -> None:
     if done:
         print(f"Resuming: {len(done)} question runs already recorded in {rows_path}")
     for arm in args.arms:
-        rows += run_arm(arm, questions, ask, timeout_s=args.timeout, rows_path=rows_path, done=done)
+        rows += run_arm(
+            arm,
+            questions,
+            ask,
+            timeout_s=args.timeout,
+            rows_path=rows_path,
+            done=done,
+            judge=judge,
+        )
     summary = write_summary(rows, out_dir)
     print(json.dumps(summary, indent=2))
 

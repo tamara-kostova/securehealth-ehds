@@ -1,32 +1,183 @@
 [
-  {"id": "c01", "question": "How many condition records are there in total?"},
-  {"id": "c02", "question": "How many distinct patients have at least one condition record?"},
-  {"id": "c03", "question": "Count condition records per year of condition_start_date."},
-  {"id": "c04", "question": "What are the 10 most frequent condition concept IDs, with the number of records for each?"},
-  {"id": "c05", "question": "For each condition concept ID, how many distinct patients have it? Show the top 10."},
-  {"id": "c06", "question": "How many condition records are there per calendar month across all years (January to December)?"},
-  {"id": "c07", "question": "What is the average number of condition records per patient?"},
-  {"id": "c08", "question": "How many patients have 5 or more condition records?"},
-  {"id": "c09", "question": "What are the earliest and latest condition start dates?"},
-  {"id": "c10", "question": "How many distinct condition concepts are recorded per year?"},
-  {"id": "d01", "question": "How many drug exposure records are there in total?"},
-  {"id": "d02", "question": "How many distinct patients have at least one drug exposure?"},
-  {"id": "d03", "question": "Count drug exposure records per year."},
-  {"id": "d04", "question": "What are the 10 most frequently prescribed drug concept IDs?"},
-  {"id": "d05", "question": "What is the median number of drug exposure records per patient?"},
-  {"id": "d06", "question": "For each year, how many distinct patients had a drug exposure?"},
-  {"id": "d07", "question": "How many patients have exposures to 3 or more distinct drug concepts?"},
-  {"id": "d08", "question": "Show the distribution of the number of distinct drugs per patient as a table of (number of drugs, number of patients)."},
-  {"id": "m01", "question": "How many measurement records are there in total?"},
-  {"id": "m02", "question": "How many distinct patients have at least one measurement?"},
-  {"id": "m03", "question": "Count measurement records per year."},
-  {"id": "m04", "question": "What are the 10 most frequent measurement concept IDs?"},
-  {"id": "m05", "question": "What is the average number of measurements per patient per year?"},
-  {"id": "m06", "question": "For each measurement concept ID, give the first and last date it was recorded. Show the 10 most frequent concepts."},
-  {"id": "x01", "question": "How many patients have both a condition record and a drug exposure record?"},
-  {"id": "x02", "question": "How many patients have a condition record but no drug exposure record?"},
-  {"id": "x03", "question": "For each year, count the patients who have both a condition and a measurement recorded in that year."},
-  {"id": "x04", "question": "Among patients with the most frequent condition concept, what are the 5 most frequent drug concept IDs?"},
-  {"id": "x05", "question": "What is the average number of days between a patient's first condition record and their first drug exposure?"},
-  {"id": "x06", "question": "Build one summary table with one row per view (conditions, drugs, measurements) giving the number of records, distinct patients and distinct concepts."}
+ {
+  "id": "c01",
+  "question": "How many condition records are there in total?",
+  "reference_sql": "SELECT COUNT(*) AS n FROM conditions"
+ },
+ {
+  "id": "c02",
+  "question": "How many distinct patients have at least one condition record?",
+  "reference_sql": "SELECT COUNT(DISTINCT pseudo_id) AS n FROM conditions"
+ },
+ {
+  "id": "c03",
+  "question": "Count condition records per year of condition_start_date.",
+  "reference_sql": "SELECT EXTRACT(YEAR FROM condition_start_date)::int AS year, COUNT(*) AS n FROM conditions GROUP BY 1"
+ },
+ {
+  "id": "c04",
+  "question": "What are the 10 most frequent condition concept IDs, with the number of records for each?",
+  "reference_sql": "SELECT condition_concept_id, n FROM (SELECT condition_concept_id, COUNT(*) AS n, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM conditions  GROUP BY condition_concept_id) t WHERE r <= 10",
+  "top_n": {
+   "n": 10,
+   "by": "n"
+  }
+ },
+ {
+  "id": "c05",
+  "question": "For each condition concept ID, how many distinct patients have it? Show the top 10.",
+  "reference_sql": "SELECT condition_concept_id, n FROM (SELECT condition_concept_id, COUNT(DISTINCT pseudo_id) AS n, RANK() OVER (ORDER BY COUNT(DISTINCT pseudo_id) DESC) AS r FROM conditions  GROUP BY condition_concept_id) t WHERE r <= 10",
+  "top_n": {
+   "n": 10,
+   "by": "n"
+  }
+ },
+ {
+  "id": "c06",
+  "question": "Count condition records per calendar month (1 to 12), combining all years.",
+  "reference_sql": "SELECT EXTRACT(MONTH FROM condition_start_date)::int AS month, COUNT(*) AS n FROM conditions GROUP BY 1"
+ },
+ {
+  "id": "c07",
+  "question": "What is the average number of condition records per patient?",
+  "reference_sql": "SELECT COUNT(*)::float / COUNT(DISTINCT pseudo_id) AS avg FROM conditions"
+ },
+ {
+  "id": "c08",
+  "question": "How many patients have 5 or more condition records?",
+  "reference_sql": "SELECT COUNT(*) AS n FROM (SELECT pseudo_id FROM conditions GROUP BY 1 HAVING COUNT(*) >= 5) t"
+ },
+ {
+  "id": "c09",
+  "question": "What are the earliest and latest condition start dates?",
+  "reference_sql": "SELECT MIN(condition_start_date) AS earliest, MAX(condition_start_date) AS latest FROM conditions"
+ },
+ {
+  "id": "c10",
+  "question": "How many distinct condition concepts are recorded per year?",
+  "reference_sql": "SELECT EXTRACT(YEAR FROM condition_start_date)::int AS year, COUNT(DISTINCT condition_concept_id) AS n FROM conditions GROUP BY 1"
+ },
+ {
+  "id": "d01",
+  "question": "How many drug exposure records are there in total?",
+  "reference_sql": "SELECT COUNT(*) AS n FROM drugs"
+ },
+ {
+  "id": "d02",
+  "question": "How many distinct patients have at least one drug exposure?",
+  "reference_sql": "SELECT COUNT(DISTINCT pseudo_id) AS n FROM drugs"
+ },
+ {
+  "id": "d03",
+  "question": "Count drug exposure records per year.",
+  "reference_sql": "SELECT EXTRACT(YEAR FROM drug_exposure_start_date)::int AS year, COUNT(*) AS n FROM drugs GROUP BY 1"
+ },
+ {
+  "id": "d04",
+  "question": "What are the 10 most frequently prescribed drug concept IDs?",
+  "reference_sql": "SELECT drug_concept_id, n FROM (SELECT drug_concept_id, COUNT(*) AS n, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM drugs  GROUP BY drug_concept_id) t WHERE r <= 10",
+  "top_n": {
+   "n": 10,
+   "by": "n"
+  }
+ },
+ {
+  "id": "d05",
+  "question": "What is the median number of drug exposure records per patient?",
+  "reference_sql": "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY c) AS median FROM (SELECT COUNT(*) AS c FROM drugs GROUP BY pseudo_id) t"
+ },
+ {
+  "id": "d06",
+  "question": "For each year, how many distinct patients had a drug exposure?",
+  "reference_sql": "SELECT EXTRACT(YEAR FROM drug_exposure_start_date)::int AS year, COUNT(DISTINCT pseudo_id) AS n FROM drugs GROUP BY 1"
+ },
+ {
+  "id": "d07",
+  "question": "How many patients have exposures to 3 or more distinct drug concepts?",
+  "reference_sql": "SELECT COUNT(*) AS n FROM (SELECT pseudo_id FROM drugs GROUP BY 1 HAVING COUNT(DISTINCT drug_concept_id) >= 3) t"
+ },
+ {
+  "id": "d08",
+  "question": "Show the distribution of the number of distinct drugs per patient as a table of (number of drugs, number of patients).",
+  "reference_sql": "SELECT k AS n_drugs, COUNT(*) AS n_patients FROM (SELECT pseudo_id, COUNT(DISTINCT drug_concept_id) AS k FROM drugs GROUP BY 1) t GROUP BY 1"
+ },
+ {
+  "id": "m01",
+  "question": "How many measurement records are there in total?",
+  "reference_sql": "SELECT COUNT(*) AS n FROM measurements"
+ },
+ {
+  "id": "m02",
+  "question": "How many distinct patients have at least one measurement?",
+  "reference_sql": "SELECT COUNT(DISTINCT pseudo_id) AS n FROM measurements"
+ },
+ {
+  "id": "m03",
+  "question": "Count measurement records per year.",
+  "reference_sql": "SELECT EXTRACT(YEAR FROM measurement_date)::int AS year, COUNT(*) AS n FROM measurements GROUP BY 1"
+ },
+ {
+  "id": "m04",
+  "question": "What are the 10 most frequent measurement concept IDs?",
+  "reference_sql": [
+   "SELECT measurement_concept_id, n FROM (SELECT measurement_concept_id, COUNT(*) AS n, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM measurements  GROUP BY measurement_concept_id) t WHERE r <= 10",
+   "SELECT measurement_concept_id, n FROM (SELECT measurement_concept_id, COUNT(*) AS n, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM measurements WHERE measurement_concept_id <> 0 GROUP BY measurement_concept_id) t WHERE r <= 10"
+  ],
+  "top_n": {
+   "n": 10,
+   "by": "n"
+  }
+ },
+ {
+  "id": "m05",
+  "question": "For each year, what is the average number of measurement records per patient who had a measurement in that year?",
+  "reference_sql": "SELECT EXTRACT(YEAR FROM measurement_date)::int AS year, COUNT(*)::float / COUNT(DISTINCT pseudo_id) AS avg FROM measurements GROUP BY 1"
+ },
+ {
+  "id": "m06",
+  "question": "For each measurement concept ID, give the first and last date it was recorded. Show the 10 most frequent concepts.",
+  "reference_sql": [
+   "SELECT m.measurement_concept_id, t.n, MIN(m.measurement_date) AS first, MAX(m.measurement_date) AS last FROM measurements m JOIN (SELECT measurement_concept_id, n FROM (SELECT measurement_concept_id, COUNT(*) AS n, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM measurements  GROUP BY 1) x WHERE r <= 10) t USING (measurement_concept_id) GROUP BY 1, 2",
+   "SELECT m.measurement_concept_id, t.n, MIN(m.measurement_date) AS first, MAX(m.measurement_date) AS last FROM measurements m JOIN (SELECT measurement_concept_id, n FROM (SELECT measurement_concept_id, COUNT(*) AS n, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM measurements WHERE measurement_concept_id <> 0 GROUP BY 1) x WHERE r <= 10) t USING (measurement_concept_id) GROUP BY 1, 2"
+  ],
+  "top_n": {
+   "n": 10,
+   "by": "n",
+   "drop_by": true
+  }
+ },
+ {
+  "id": "x01",
+  "question": "How many patients have both a condition record and a drug exposure record?",
+  "reference_sql": "SELECT COUNT(*) AS n FROM (SELECT pseudo_id FROM conditions INTERSECT SELECT pseudo_id FROM drugs) t"
+ },
+ {
+  "id": "x02",
+  "question": "How many patients have a condition record but no drug exposure record?",
+  "reference_sql": "SELECT COUNT(*) AS n FROM (SELECT pseudo_id FROM conditions EXCEPT SELECT pseudo_id FROM drugs) t"
+ },
+ {
+  "id": "x03",
+  "question": "For each year, count the patients who have both a condition and a measurement recorded in that year.",
+  "reference_sql": "SELECT year, COUNT(*) AS n FROM (SELECT DISTINCT pseudo_id, EXTRACT(YEAR FROM condition_start_date)::int AS year FROM conditions INTERSECT SELECT DISTINCT pseudo_id, EXTRACT(YEAR FROM measurement_date)::int FROM measurements) t GROUP BY 1"
+ },
+ {
+  "id": "x04",
+  "question": "Among patients who have the most frequent condition concept (by number of records), what are the 5 most frequent drug concept IDs (by number of records)?",
+  "reference_sql": "SELECT drug_concept_id, n FROM (SELECT drug_concept_id, COUNT(*) AS n, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM drugs WHERE pseudo_id IN (SELECT pseudo_id FROM conditions WHERE condition_concept_id = (SELECT condition_concept_id FROM conditions GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1)) GROUP BY drug_concept_id) t WHERE r <= 5",
+  "top_n": {
+   "n": 5,
+   "by": "n"
+  }
+ },
+ {
+  "id": "x05",
+  "question": "For patients with both a condition and a drug exposure, what is the average number of days from their first condition record to their first drug exposure (negative when the drug came first)?",
+  "reference_sql": "SELECT AVG(d.first_drug - c.first_cond) AS avg_days FROM (SELECT pseudo_id, MIN(condition_start_date) AS first_cond FROM conditions GROUP BY 1) c JOIN (SELECT pseudo_id, MIN(drug_exposure_start_date) AS first_drug FROM drugs GROUP BY 1) d USING (pseudo_id)"
+ },
+ {
+  "id": "x06",
+  "question": "Build one summary table with one row per view (conditions, drugs, measurements) giving the number of records, distinct patients and distinct concepts.",
+  "reference_sql": "SELECT 'conditions' AS view, COUNT(*) AS records, COUNT(DISTINCT pseudo_id) AS patients, COUNT(DISTINCT condition_concept_id) AS concepts FROM conditions UNION ALL SELECT 'drugs', COUNT(*), COUNT(DISTINCT pseudo_id), COUNT(DISTINCT drug_concept_id) FROM drugs UNION ALL SELECT 'measurements', COUNT(*), COUNT(DISTINCT pseudo_id), COUNT(DISTINCT measurement_concept_id) FROM measurements"
+ }
 ]

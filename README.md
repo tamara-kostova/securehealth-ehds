@@ -146,14 +146,14 @@ curl -s -X POST http://localhost:8006/skills/<id>/approve \
 
 ### Measuring whether skills help
 
-`evaluation/skill_eval.py` runs 30 analysis questions (`evaluation/questions.json`) three times on the same permit: with skills off, with skills on, and a second pass with skills on that reuses what the first pass stored. A question counts as solved when the generated code runs without an error and returns no person identifier; this checks that the code runs, not that the answer is correct. Run it with the permit's own database user, where a notebook would run:
+`evaluation/skill_eval.py` runs 30 analysis questions (`evaluation/questions.json`) three times on the same permit: with skills off, with skills on, and a second pass with skills on that reuses what the first pass stored. A question counts as solved when the generated code runs without an error and returns no person identifier. A solved question is then checked for correctness against `reference_sql` in `questions.json`, run as the permit's own user on the same views (`evaluation/correctness.py`). The answer may be a variable the code defined (a DataFrame, a Series or a single value; column names, column order and row order do not matter) or, for answers of up to three values, the code's printed output. Ties at a top-N cut-off are accepted either way. Run it with the permit's own database user, where a notebook would run:
 
 ```bash
 PERMIT_ID=<id> DATABASE_URL=<SPE user URL> LLM_GATEWAY_URL=http://localhost:8006 \
   python -m evaluation.skill_eval --out evaluation/results
 ```
 
-It writes per-question rows and a summary with success rates, Wilson intervals and a paired McNemar test.
+It writes per-question rows (`ok`, `correct`, `match_source`, attempts, skill use) and a summary with solved and correct rates, first-attempt counts, Wilson intervals and paired McNemar tests.
 
 ## OHDSI Tools Under a Permit
 
