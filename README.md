@@ -127,6 +127,7 @@ How a skill is handled:
 3. **Validation in the SPE.** `run_assistant()` in the notebook runs the generated code against the permit's views and reports the outcome. The first successful run makes the skill `validated`; a failed run makes it `rejected`.
 4. **Review (optional).** A reviewer can approve or reject a skill. With `SKILL_REQUIRE_APPROVAL=true`, only approved skills are reused.
 5. **Reuse.** A validated or approved skill that matches a new question is given to the small model up front. Matching uses embeddings when `EMBEDDING_PROVIDER` is set, and keyword overlap otherwise.
+6. **Refinement.** When code that used a stored skill fails, the synthesis model revises that skill for the new question. The revision must keep the function name, must pass the static check again, and must still run the example call of the skill it revises. It is stored as a new candidate; once it has run successfully it takes the old skill's place, and the old one is kept with status `superseded` (never deleted or overwritten). A reviewer-approved skill is only replaced when a reviewer approves the revision. `SKILL_REFINE=false` switches this off.
 
 In a notebook:
 
@@ -146,14 +147,33 @@ curl -s -X POST http://localhost:8006/skills/<id>/approve \
 
 ### Measuring whether skills help
 
-`evaluation/skill_eval.py` runs 30 analysis questions (`evaluation/questions.json`) three times on the same permit: with skills off, with skills on, and a second pass with skills on that reuses what the first pass stored. A question counts as solved when the generated code runs without an error and returns no person identifier. A solved question is then checked for correctness against `reference_sql` in `questions.json`, run as the permit's own user on the same views (`evaluation/correctness.py`). The answer may be a variable the code defined (a DataFrame, a Series or a single value; column names, column order and row order do not matter) or, for answers of up to three values, the code's printed output. Ties at a top-N cut-off are accepted either way. Run it with the permit's own database user, where a notebook would run:
+The evaluation asks whether skills help on questions the copilot has not seen.
+
+**Questions.** `evaluation/questions.json` holds 72 questions in 24 families. A family is one kind of analysis (patients with a diagnosis, counts per year, top 10 concepts, patients by sex or decade of birth, inpatient visits, patients in two views, and so on). Each family has one `library` question, one `heldout` rewording of it, and one `heldout` transfer to another view or parameter. Skills are built on the 24 library questions and measured on the 48 held-out ones.
+
+**References.** Every question has `reference_sql`, run as the permit's own user on the same views the copilot sees. `evaluation/reference_pandas.py` computes every answer a second time in pandas, and `python -m evaluation.check_references` requires the two to agree. Run it after changing a question, the data or the permit.
+
+**Correctness.** A question is *solved* when the generated code runs without an error and returns no person identifier. It is *correct* when the answer also matches the reference (`evaluation/correctness.py`). The answer may be a variable the code defined (a DataFrame, a Series or a single value) or, for answers of up to three values, the code's printed output. Column names, column order and row order do not matter; integer values must match exactly and averages may be rounded. Ties at a top-N cut-off are accepted either way. For top-N questions the summary also reports whether a correct answer was sorted from highest to lowest.
+
+**Arms.**
+
+| Arm | Questions | What it does |
+|---|---|---|
+| `no_skills` | all 72 | Skills off: the baseline |
+| `build` | 24 library | Skills on from an empty store; failures make the synthesis model write skills. The library is saved afterwards |
+| `skills` | 48 held-out | Starts from the saved library; a stored skill is used as it is |
+| `refine` | 48 held-out | Starts from the same library; a stored skill is revised when code that used it fails |
+| `refine_feedback` | 48 held-out | As `refine`, and an answer that runs but is wrong is reported to the copilot once. The evaluation knows this from the reference; in a real SPE the researcher would have to say so |
 
 ```bash
-PERMIT_ID=<id> DATABASE_URL=<SPE user URL> LLM_GATEWAY_URL=http://localhost:8006 \
+python -m evaluation.setup_permit        # creates the evaluation permit, writes permit.env
+set -a; . evaluation/results/permit.env; set +a
+python -m evaluation.check_references
+SKILL_STORE_URL=<the gateway's DATABASE_URL> LLM_GATEWAY_URL=http://localhost:8006 \
   python -m evaluation.skill_eval --out evaluation/results
 ```
 
-It writes per-question rows (`ok`, `correct`, `match_source`, attempts, skill use) and a summary with solved and correct rates, first-attempt counts, Wilson intervals and paired McNemar tests.
+The run empties the gateway's skill store (after copying it once to `llm_skills_backup_before_evaluation`) and resets it between arms, which is why it needs the gateway's database. It writes one row per question and arm, a summary with solved and correct rates, Wilson intervals, results by variant, paired McNemar tests between arms and how often each skill was used and right, and the skill store after each arm (`skills_after_<arm>.json`). An interrupted run resumes.
 
 ## OHDSI Tools Under a Permit
 
@@ -161,11 +181,11 @@ A pseudonymized permit also gets its data shaped as the OMOP CDM, so standard OH
 
 | Schema | Contents | Access |
 |---|---|---|
-| `permit_<id>` | The simple views `conditions`, `drugs`, `measurements` (used by the copilot) | read |
+| `permit_<id>` | The simple views used by the copilot, one per permitted domain: `conditions`, `drugs`, `measurements`, `visits` (visit type and dates) and `persons` (sex and year of birth) | read |
 | `permit_<id>_cdm` | `person`, `observation_period`, `condition_occurrence`, `drug_exposure`, `measurement` and the vocabulary tables, limited to the permit's domains, persons, concepts and time window | read |
 | `permit_<id>_results` | Empty; for cohort tables and other intermediate results | read and write |
 
-In the CDM views `person_id` is an integer pseudonym derived from the same salted hash as the text `pseudo_id`, and month/day of birth, location, provider, visit and source-value columns are NULL. `observation_period` is derived from the permitted events only. Anonymized permits have no CDM schema, because OHDSI tools need to link a person's records.
+In the CDM views `person_id` is an integer pseudonym derived from the same salted hash as the text `pseudo_id`, and month/day of birth, location, provider, visit and source-value columns are NULL. `observation_period` is derived from the permitted condition, drug and measurement events only. Visits have a simple view but no CDM table: the CDM views blank visit links. Anonymized permits have no CDM schema, because OHDSI tools need to link a person's records.
 
 Build the SPE image that contains R and the OHDSI packages (DatabaseConnector, SqlRender, CirceR, CohortGenerator), and tell the provisioner to use it:
 
@@ -234,6 +254,8 @@ Additional optional variables (service URLs, model names, `INTERNAL_API_KEY`, et
 
 Uses synthetic patient data only - no real health records.
 
+A permit can cover five domains: `Condition`, `Drug`, `Measurement`, `Visit` and `Person`. Any other domain is refused when the permit is created. `Person` exposes sex and year of birth of the permitted patients, nothing else.
+
 ### OMOP clinical data (Synthea)
 
 ```bash
@@ -248,6 +270,8 @@ Download vocabulary files from [athena.ohdsi.org](https://athena.ohdsi.org), unz
 python sql/load_vocab.py --vocab synthea/vocab/
 python sql/load_vocab.py --remap   # fix concept_ids in clinical tables
 ```
+
+The ETL maps Synthea's encounter classes to standard visit concepts (inpatient 9201, emergency and urgent care 9203, home 581476, nursing facility and hospice 42898160, everything else outpatient 9202).
 
 The `--remap` step maps the SNOMED, RxNorm and LOINC codes stored by the Synthea ETL to OMOP standard concept IDs, following ATHENA's "Maps to" relationship for codes that are not standard themselves. A code with no standard concept becomes 0. Run it once after the vocabulary load; it refuses to run twice.
 

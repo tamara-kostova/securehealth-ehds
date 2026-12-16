@@ -490,15 +490,15 @@ def test_run_arm_and_summary():
             return {"ok": True, "attempts": 1, "skill_source": "synthesized", "skill_id": 3}
         return {"ok": True, "attempts": 1}
 
-    rows = run_arm("no_skills", questions, ask) + run_arm("skills_cold", questions, ask)
+    rows = run_arm("no_skills", questions, ask) + run_arm("skills", questions, ask)
     summary = summarise(rows)
 
     assert summary["arms"]["no_skills"]["solved"] == 1
-    assert summary["arms"]["skills_cold"]["solved"] == 2
-    assert summary["arms"]["skills_cold"]["skills_synthesized"] == 1
-    comparison = summary["comparisons"]["skills_cold_vs_no_skills"]
-    assert comparison["solved_only_with_skills"] == 1
-    assert comparison["solved_only_without_skills"] == 0
+    assert summary["arms"]["skills"]["solved"] == 2
+    assert summary["arms"]["skills"]["skills_synthesized"] == 1
+    comparison = summary["comparisons"]["skills_vs_no_skills"]
+    assert comparison["solved_only_skills"] == 1
+    assert comparison["solved_only_no_skills"] == 0
 
 
 def test_run_arm_survives_a_crashing_question():
