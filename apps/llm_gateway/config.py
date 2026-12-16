@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     # When true, a skill is reused only after a reviewer approved it.
     # When false, a skill that ran successfully once in an SPE may be reused.
     skill_require_approval: bool = False
+    # When true, a stored skill is revised by the synthesis model when code that used it
+    # fails, and the revision takes the skill's place once it has run successfully.
+    skill_refine: bool = True
     # Embeddings for skill retrieval ("none" = keyword overlap only)
     embedding_provider: Literal["none", "ollama", "openai"] = "none"
     ollama_embedding_model: str = "nomic-embed-text"

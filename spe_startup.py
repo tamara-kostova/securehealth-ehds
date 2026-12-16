@@ -52,7 +52,13 @@ _ID_COLUMNS = ("pseudo_id", "person_id")
 last_assistant_response: dict = {}
 
 
-def _post_chat(question: str, use_skills: bool, previous_code=None, execution_error=None):
+def _post_chat(
+    question: str,
+    use_skills: bool,
+    previous_code=None,
+    execution_error=None,
+    refine_skills: bool = True,
+):
     """One call to the gateway. Returns (reply_text, response_json)."""
     try:
         resp = requests.post(
@@ -66,6 +72,7 @@ def _post_chat(question: str, use_skills: bool, previous_code=None, execution_er
                 "use_skills": use_skills,
                 "previous_code": previous_code,
                 "execution_error": execution_error,
+                "refine_skills": refine_skills,
             },
             timeout=180,
         )
@@ -146,12 +153,19 @@ def run_assistant(
     use_skills: bool = True,
     max_retries: int = 1,
     namespace: dict | None = None,
+    refine_skills: bool = True,
+    previous_code: str | None = None,
+    problem: str | None = None,
 ) -> dict:
     """Ask the copilot, run the code it returns, and retry once if the code fails.
 
     When the code fails, the error is sent back to the gateway, which can then have a
-    more capable model write a helper skill. Each run of code that used a skill is
-    reported to the gateway, so a skill is only kept once it has actually worked here.
+    more capable model write a helper skill, or revise the stored skill the code used
+    (unless `refine_skills` is false). Each run of code that used a skill is reported to
+    the gateway, so a skill is only kept once it has actually worked here.
+
+    To report that an earlier answer ran but was wrong, pass its code as `previous_code`
+    and what was wrong as `problem`; the first request then goes out as a retry.
 
     Returns a dict with: ok, attempts, reply, code, error, skill_id, skill_source.
     The variables the code defines are left in the notebook namespace.
@@ -163,13 +177,12 @@ def run_assistant(
         except NameError:
             namespace = globals()
 
-    previous_code = None
-    error = None
+    error = problem
     reply, code, data = "", "", {}
     attempts = 0
     for _ in range(max_retries + 1):
         attempts += 1
-        reply, data = _post_chat(question, use_skills, previous_code, error)
+        reply, data = _post_chat(question, use_skills, previous_code, error, refine_skills)
         last_assistant_response = data
         if not data:
             return {
@@ -187,6 +200,12 @@ def run_assistant(
             # Define the helper the reply is told to call. It passed the gateway's
             # static check before it was stored.
             error = execute_code(data["skill_code"], namespace)
+        if error is None and data.get("skill_regression_call"):
+            # A revised skill must still do what the skill it replaces did. Run the old
+            # example call on a copy of the namespace, so its result is not kept.
+            broken = execute_code(data["skill_regression_call"], dict(namespace))
+            if broken:
+                error = f"The revised helper no longer runs its original example call: {broken}"
         if error is None:
             error = execute_code(code, namespace)
         _send_skill_feedback(data.get("skill_id"), error is None, error)

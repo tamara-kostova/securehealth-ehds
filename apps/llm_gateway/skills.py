@@ -27,7 +27,9 @@ from shared.db import engine
 
 from .embeddings import cosine
 
-STATUSES = ("candidate", "validated", "approved", "rejected")
+# "superseded": a refined version of the skill took its place. The row is kept for the
+# audit trail and is never offered again.
+STATUSES = ("candidate", "validated", "approved", "rejected", "superseded")
 
 
 @dataclass
@@ -47,12 +49,16 @@ class Skill:
     reviewed_by: str | None = None
     # One line showing how to call the function, written with the skill.
     example_call: str = ""
+    # A refined skill points at the skill it revises; the revised one points back once
+    # the refinement has proved itself and replaced it.
+    parent_id: int | None = None
+    superseded_by: int | None = None
 
 
 _COLUMNS = (
     "id, name, description, code, trigger_keywords, created_at, use_count, "
     "status, source_provider, embedding, success_count, failure_count, reviewed_by, "
-    "example_call"
+    "example_call, parent_id, superseded_by"
 )
 
 
@@ -72,6 +78,8 @@ def _to_skill(row) -> Skill:
         failure_count=row.failure_count,
         reviewed_by=row.reviewed_by,
         example_call=row.example_call or "",
+        parent_id=row.parent_id,
+        superseded_by=row.superseded_by,
     )
 
 
@@ -101,6 +109,8 @@ def ensure_skills_table() -> None:
                 "reviewed_by VARCHAR(200)",
                 "reviewed_at TIMESTAMPTZ",
                 "example_call TEXT NOT NULL DEFAULT ''",
+                "parent_id INTEGER",
+                "superseded_by INTEGER",
             ):
                 conn.execute(text(f"ALTER TABLE llm_skills ADD COLUMN IF NOT EXISTS {ddl}"))
     except Exception:
@@ -111,7 +121,8 @@ def store_skill(skill: Skill) -> Skill:
     """Insert a new skill and return it with its database id.
 
     An existing skill is never replaced. If the name is taken, the new skill is stored
-    as name_v2, name_v3, and so on.
+    as name_v2, name_v3, and so on. A refined skill is a new row too: it takes the place
+    of its parent for reuse through `supersede`, and the parent's row stays.
     """
     base = skill.name
     try:
@@ -122,9 +133,10 @@ def store_skill(skill: Skill) -> Skill:
                     text("""
                         INSERT INTO llm_skills
                             (name, description, code, trigger_keywords,
-                             status, source_provider, embedding, example_call)
+                             status, source_provider, embedding, example_call, parent_id)
                         VALUES (:name, :description, :code, :keywords,
-                                :status, :source_provider, :embedding, :example_call)
+                                :status, :source_provider, :embedding, :example_call,
+                                :parent_id)
                         ON CONFLICT (name) DO NOTHING
                         RETURNING id, created_at
                     """),
@@ -137,6 +149,7 @@ def store_skill(skill: Skill) -> Skill:
                         "source_provider": skill.source_provider,
                         "embedding": skill.embedding,
                         "example_call": skill.example_call,
+                        "parent_id": skill.parent_id,
                     },
                 ).fetchone()
                 if row:
@@ -291,12 +304,36 @@ def record_outcome(skill_id: int, ok: bool) -> Skill | None:
             )
     except Exception:
         return None
+    promoted = skill.status == "candidate" and new_status == "validated"
     skill.status = new_status
     if ok:
         skill.success_count += 1
     else:
         skill.failure_count += 1
+    # A refinement that has now run successfully replaces the skill it revises. A
+    # reviewer's approval is not undone automatically: an approved parent stays until
+    # a reviewer approves the refinement.
+    if promoted and skill.parent_id is not None:
+        parent = get_skill(skill.parent_id)
+        if parent is not None and parent.status == "validated":
+            supersede(parent.skill_id, skill.skill_id)
     return skill
+
+
+def supersede(parent_id: int, successor_id: int) -> bool:
+    """Retire a skill in favour of its refinement. The row is kept, never deleted."""
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE llm_skills SET status = 'superseded', superseded_by = :successor "
+                    "WHERE id = :parent AND status IN ('validated', 'approved')"
+                ),
+                {"successor": successor_id, "parent": parent_id},
+            )
+    except Exception:
+        return False
+    return True
 
 
 def review_skill(skill_id: int, approve: bool, reviewer: str) -> Skill | None:
@@ -322,6 +359,8 @@ def review_skill(skill_id: int, approve: bool, reviewer: str) -> Skill | None:
         return None
     skill.status = new_status
     skill.reviewed_by = reviewer
+    if approve and skill.parent_id is not None:
+        supersede(skill.parent_id, skill.skill_id)
     return skill
 
 
