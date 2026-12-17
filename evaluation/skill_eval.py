@@ -14,8 +14,11 @@ question and not only whether it is found again for the same one.
     no_skills        skills off, every question (the baseline)
     build            skills on, library questions: failures make the stronger model
                      write skills. The skill store is emptied first and saved afterwards.
-    skills           skills on, held-out questions, starting from the saved library.
-                     A stored skill is used as it is.
+    reuse            held-out questions, starting from the saved library. Only stored
+                     skills are used and no new one is written, so this arm shows what
+                     the library is worth on questions it was not built from.
+    skills           the same, and a failure without a matching skill makes the stronger
+                     model write one for that question. A stored skill is used as it is.
     refine           the same, starting from the same saved library, but a stored skill
                      is revised when the code that used it fails.
     refine_feedback  as refine, and when an answer runs but is wrong the copilot is told
@@ -24,7 +27,8 @@ question and not only whether it is found again for the same one.
 
 A question counts as solved when the generated code runs without an error and its
 result does not carry a person identifier. A database statement that runs longer than
---statement-timeout (60 seconds) is ended by the database and counts as an error. A solved question is also checked for
+--statement-timeout (60 seconds) is ended by the database and counts as an error, and so
+does code that needs more memory than --memory-limit (3 GB). A solved question is also checked for
 correctness: each question has `reference_sql`, run as the permit's user on the same
 views, and the answer the code produced (a variable it defined, or for short answers its
 printed output) must match it (see evaluation/correctness.py, and check_references.py
@@ -50,6 +54,7 @@ import io
 import json
 import math
 import os
+import resource
 import signal
 from pathlib import Path
 
@@ -59,6 +64,7 @@ LIBRARY, HELDOUT = "library", "heldout"
 ARM_SETTINGS = {
     "no_skills": {"roles": (LIBRARY, HELDOUT), "use_skills": False, "refine": False},
     "build": {"roles": (LIBRARY,), "use_skills": True, "refine": False},
+    "reuse": {"roles": (HELDOUT,), "use_skills": True, "refine": False, "synthesize": False},
     "skills": {"roles": (HELDOUT,), "use_skills": True, "refine": False},
     "refine": {"roles": (HELDOUT,), "use_skills": True, "refine": True},
     "refine_feedback": {
@@ -70,12 +76,14 @@ ARM_SETTINGS = {
 }
 ARMS = tuple(ARM_SETTINGS)
 # Arms that start from the library saved after `build`.
-LIBRARY_ARMS = ("skills", "refine", "refine_feedback")
+LIBRARY_ARMS = ("reuse", "skills", "refine", "refine_feedback")
 LIBRARY_SNAPSHOT = "after_build"
 # Paired comparisons reported in the summary, on the questions both arms ran.
 COMPARISONS = (
     ("build", "no_skills"),
+    ("reuse", "no_skills"),
     ("skills", "no_skills"),
+    ("skills", "reuse"),
     ("refine", "no_skills"),
     ("refine", "skills"),
     ("refine_feedback", "skills"),
@@ -193,6 +201,19 @@ def summarise(rows: list[dict]) -> dict:
                 "skills_refined": sum(1 for r in arm_rows if r["skill_source"] == "refined"),
             }
         )
+        offered = [r for r in arm_rows if r.get("skill_called") is not None]
+        if offered:
+            # Did the small model use the skill it was given, and did that decide it?
+            used = [r for r in offered if r["skill_called"]]
+            ignored = [r for r in offered if not r["skill_called"]]
+            entry["skill_offered"] = {
+                "n": len(offered),
+                "asked_again": sum(1 for r in offered if r.get("asked_again")),
+                "called": len(used),
+                "called_and_correct": sum(1 for r in used if r["correct"]),
+                "ignored": len(ignored),
+                "ignored_and_correct": sum(1 for r in ignored if r["correct"]),
+            }
         variants = sorted({r.get("variant") or "" for r in arm_rows} - {""})
         if variants:
             entry["by_variant"] = {
@@ -264,6 +285,8 @@ FIELDS = [
     "feedback",
     "skill_source",
     "skill_id",
+    "skill_called",
+    "asked_again",
     "error",
 ]
 
@@ -285,8 +308,23 @@ def load_rows(path: Path) -> list[dict]:
         row["correct"] = _optional_bool(row.get("correct"))
         row["in_order"] = _optional_bool(row.get("in_order"))
         row["feedback"] = row.get("feedback") == "True"
+        row["skill_called"] = _optional_bool(row.get("skill_called"))
+        row["asked_again"] = row.get("asked_again") == "True"
         row["match_source"] = row.get("match_source") or ""
     return rows
+
+
+def _stop_if_skill_model_is_down(arm: str, item: dict, result: dict) -> None:
+    """End the run, without a row for this question, when no skill could be written.
+
+    Otherwise the arm would quietly be measured without the model it is about. Running
+    the command again resumes at this question.
+    """
+    problem = result.get("skill_service_error")
+    if problem:
+        raise SystemExit(
+            f"[{arm}] {item['id']}: stopped, the skill-writing model is not available: {problem}"
+        )
 
 
 def _guarded(call, timeout_s: int, printed: io.StringIO) -> dict:
@@ -316,7 +354,7 @@ def answer_preview(result: dict, limit: int = 400) -> dict[str, str]:
         kind = type(value).__name__
         if kind in ("DataFrame", "Series"):
             preview[name] = f"{kind}{value.shape}\n{value.head(5).to_string()}"[:limit]
-        elif isinstance(value, (int, float, str, list, tuple)) or hasattr(value, "item"):
+        elif isinstance(value, (int, float, str, list, tuple, dict)) or hasattr(value, "item"):
             preview[name] = repr(value)[:limit]
     return preview
 
@@ -376,6 +414,7 @@ def run_arm(
             continue
         printed = io.StringIO()
         result = _guarded(lambda item=item: ask(item["question"], use_skills), timeout_s, printed)
+        _stop_if_skill_model_is_down(arm, item, result)
         ok = bool(result.get("ok"))
         attempts = int(result.get("attempts") or 0)
 
@@ -403,6 +442,7 @@ def run_arm(
                     timeout_s,
                     printed,
                 )
+                _stop_if_skill_model_is_down(arm, item, result)
                 ok = bool(result.get("ok"))
                 attempts += int(result.get("attempts") or 0)
                 if result.get("skill_id") is None:
@@ -423,14 +463,18 @@ def run_arm(
             "feedback": feedback,
             "skill_source": result.get("skill_source") or "",
             "skill_id": result.get("skill_id") or "",
+            "skill_called": result.get("skill_called"),
+            "asked_again": bool(result.get("asked_again")),
             "error": (result.get("error") or "")[:300],
         }
         rows.append(row)
         if rows_path is not None:
             new_file = not rows_path.exists()
             rows_path.parent.mkdir(parents=True, exist_ok=True)
+            # A resumed file keeps the columns it was started with.
+            fields = FIELDS if new_file else rows_path.read_text().splitlines()[0].split(",")
             with open(rows_path, "a", newline="") as fh:
-                writer = csv.DictWriter(fh, fieldnames=FIELDS)
+                writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
                 if new_file:
                     writer.writeheader()
                 writer.writerow({k: ("" if v is None else v) for k, v in row.items()})
@@ -476,7 +520,24 @@ def main() -> None:
         help="the gateway's database, to empty, save and restore the skill store "
         "(default: $SKILL_STORE_URL)",
     )
+    parser.add_argument(
+        "--library",
+        default=LIBRARY_SNAPSHOT,
+        help="saved skill library the held-out arms start from (default: the one `build` "
+        "saves; revalidate_skills.py can make another)",
+    )
+    parser.add_argument(
+        "--memory-limit",
+        type=float,
+        default=3.0,
+        help="GB of memory this process, and so the generated code, may use",
+    )
     args = parser.parse_args()
+
+    # Generated code sometimes loads whole views and joins them in pandas. Without a limit
+    # that can take down the machine; with one it fails with a MemoryError like other code.
+    limit = int(args.memory_limit * 1024**3)
+    resource.setrlimit(resource.RLIMIT_DATA, (limit, limit))
 
     # Importing spe_startup connects to DATABASE_URL and reads the permit's views,
     # exactly as a notebook kernel does.
@@ -517,7 +578,7 @@ def main() -> None:
             "available_views": list(spe.available_views),
         }
 
-    def make_ask(refine: bool):
+    def make_ask(refine: bool, synthesize: bool):
         def ask(question: str, use_skills: bool) -> dict:
             namespace = new_namespace()
             before = set(namespace)
@@ -527,6 +588,7 @@ def main() -> None:
                 max_retries=args.max_retries,
                 namespace=namespace,
                 refine_skills=refine,
+                synthesize_skills=synthesize,
             )
             return {**result, "namespace": namespace, "before": before}
 
@@ -580,12 +642,12 @@ def main() -> None:
             skill_store.clear(args.store_url)
             print("[build] skill store emptied (earlier skills are in the backup table)")
         if arm in LIBRARY_ARMS and not started:
-            count = skill_store.restore(args.store_url, LIBRARY_SNAPSHOT)
-            print(f"[{arm}] skill store reset to the library built by `build` ({count} skills)")
+            count = skill_store.restore(args.store_url, args.library)
+            print(f"[{arm}] skill store reset to the library '{args.library}' ({count} skills)")
         rows += run_arm(
             arm,
             questions,
-            make_ask(ARM_SETTINGS[arm]["refine"]),
+            make_ask(ARM_SETTINGS[arm]["refine"], ARM_SETTINGS[arm].get("synthesize", True)),
             timeout_s=args.timeout,
             rows_path=rows_path,
             done=done,

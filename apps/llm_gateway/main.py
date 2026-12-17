@@ -16,12 +16,13 @@ from shared.audit import log_event
 from .config import settings
 from .embeddings import embed
 from .providers import LLMResponse, get_provider, get_skill_synth_provider
-from .skill_safety import check_skill_code
+from .skill_safety import check_skill_code, is_safe_example_call
 from .skills import (
     STATUSES,
     Skill,
     ensure_skills_table,
     find_matching_skills,
+    get_skill,
     increment_use_count,
     is_spe_failure,
     list_skills,
@@ -138,6 +139,12 @@ class SPEChatRequest(BaseModel):
     # False keeps a stored skill as it is even when the code that used it failed (used
     # to measure the effect of refinement).
     refine_skills: bool = True
+    # False reuses stored skills but never has a new one written (used to measure what
+    # the stored library is worth by itself).
+    synthesize_skills: bool = True
+    # Set by the notebook helper when the reply ignored the skill it was given: ask the
+    # primary LLM again, only for code that calls this skill.
+    must_call_skill_id: int | None = None
 
 
 class ChatResponse(BaseModel):
@@ -154,10 +161,21 @@ class ChatResponse(BaseModel):
     # For a refined skill: the example call of the skill it revises. The notebook helper
     # runs it first, and a refinement that breaks it is reported as failed.
     skill_regression_call: str | None = None
+    # One line that calls the skill for the question it was written for. The notebook
+    # helper runs it to validate a new skill by itself.
+    skill_example_call: str | None = None
+    # Set when the synthesis model could not be reached (for example no credits left), so
+    # the caller can tell that from a model that had nothing to offer.
+    skill_service_error: str | None = None
 
 
 class SkillFeedback(BaseModel):
     ok: bool
+    # False when the code that ran did not call the skill; its outcome is then logged
+    # but not held for or against the skill.
+    called: bool = True
+    # True when the skill's own example call was run, not the primary LLM's code.
+    validation: bool = False
     error: str | None = None
     permit_id: str = "unknown"
     user_id: str = "anonymous"
@@ -224,6 +242,19 @@ A function that breaks these rules is discarded by an automatic check.
 Respond ONLY with a JSON object — no markdown fences, no extra text."""
 
 
+class SkillServiceError(Exception):
+    """The synthesis model could not be reached or refused the request."""
+
+
+def _call_synth_model(prompt: str, system: str) -> LLMResponse:
+    try:
+        return get_skill_synth_provider().chat(
+            messages=[{"role": "user", "content": prompt}], system=system
+        )
+    except Exception as exc:
+        raise SkillServiceError(str(exc)[:200]) from exc
+
+
 def _synthesize_skill(
     question: str,
     failed_reply: str,
@@ -253,11 +284,7 @@ def _synthesize_skill(
     )
 
     try:
-        synth_provider = get_skill_synth_provider()
-        response = synth_provider.chat(
-            messages=[{"role": "user", "content": prompt}],
-            system=_SKILL_SYNTH_SYSTEM,
-        )
+        response = _call_synth_model(prompt, _SKILL_SYNTH_SYSTEM)
         raw = response.content.strip()
         raw = re.sub(r"^```[a-z]*\n?", "", raw)
         raw = re.sub(r"\n?```$", "", raw.strip())
@@ -280,7 +307,7 @@ def _synthesize_skill(
             )
             return None
         example = str(data.get("example_call") or "").strip()
-        if "\n" not in example and skill.name in example and len(example) <= 300:
+        if is_safe_example_call(example, _function_name(skill.code) or skill.name):
             skill.example_call = example
         # The skill is found again by comparing a new question with the one it was
         # written for, so that is what gets embedded.
@@ -299,6 +326,8 @@ def _synthesize_skill(
             resource_id=permit_id,
             details={"error": str(exc)[:200]},
         )
+        if isinstance(exc, SkillServiceError):
+            raise
         return None
 
 
@@ -366,10 +395,7 @@ def _refine_skill(
         )
 
     try:
-        response = get_skill_synth_provider().chat(
-            messages=[{"role": "user", "content": prompt}],
-            system=_SKILL_REFINE_SYSTEM,
-        )
+        response = _call_synth_model(prompt, _SKILL_REFINE_SYSTEM)
         raw = response.content.strip()
         raw = re.sub(r"^```[a-z]*\n?", "", raw)
         raw = re.sub(r"\n?```$", "", raw.strip())
@@ -399,7 +425,7 @@ def _refine_skill(
             embedding=old.embedding,
         )
         example = str(data.get("example_call") or "").strip()
-        if "\n" not in example and name in example and len(example) <= 300:
+        if is_safe_example_call(example, name):
             revised.example_call = example
         log_event(
             "llm.skill_refined",
@@ -419,6 +445,8 @@ def _refine_skill(
             resource_id=permit_id,
             details={"stage": "refinement", "error": str(exc)[:200]},
         )
+        if isinstance(exc, SkillServiceError):
+            raise
         return None
 
 
@@ -538,6 +566,53 @@ def _with_skill(skill: Skill) -> str:
     return prompt
 
 
+_CALL_SKILL_SYSTEM = """You write one short piece of Python that calls a helper function.
+The function is ALREADY DEFINED in the kernel and is tested. It is the right tool for the
+question. Do not write SQL, do not define functions, do not load data yourself.
+
+Reply with one Python code block that calls the function, passing the pre-loaded `engine`
+and `pd` objects themselves, assigns the result to the variable `result`, and prints it.
+Use only view and column names listed in the user's message.
+"""
+
+
+def _ask_to_call(skill: Skill, context_block: str, req: SPEChatRequest) -> ChatResponse:
+    """Second request for a reply that calls `skill`, without the earlier code or error.
+
+    The small model tends to repeat earlier code when it sees it, so it is left out.
+    """
+    system = (
+        _CALL_SKILL_SYSTEM
+        + f"\nWhat the function does: {skill.description}\n```python\n{skill.code}\n```"
+    )
+    if skill.example_call:
+        system += (
+            "\nA call that works, for the question the function was written for. Change the "
+            f"arguments if this question needs it:\n```python\n{skill.example_call}\n```"
+        )
+    reply = _run_tool_loop(
+        messages=[{"role": "user", "content": f"{context_block}\n{req.question}"}],
+        system=system,
+        user_id=req.user_id,
+        context=req.permit_id,
+        tools=None,
+    )
+    log_event(
+        "llm.skill_call_requested",
+        actor=req.user_id,
+        resource_id=req.permit_id,
+        details={"skill": skill.name},
+    )
+    return ChatResponse(
+        reply=reply,
+        provider=settings.llm_provider,
+        skill_id=skill.skill_id,
+        skill_name=skill.name,
+        skill_code=skill.code,
+        skill_example_call=skill.example_call or None,
+    )
+
+
 @app.post("/chat/spe", response_model=ChatResponse)
 def chat_spe(req: SPEChatRequest):
     """Mode B — in-SPE coding assistant. Generates Python/SQL for permitted views only.
@@ -551,6 +626,8 @@ def chat_spe(req: SPEChatRequest):
       4. If the caller reports that earlier code failed and a stored skill does match,
          the synthesis LLM revises that skill (unless refine_skills is false). The
          revision replaces the stored skill once it has run successfully.
+      5. If the caller reports that the reply ignored the skill (must_call_skill_id), the
+         primary LLM is asked once more, only for code that calls it.
     """
     screened = [req.question, req.execution_error or "", req.previous_code or ""]
     pii = _check_messages_for_pii([{"content": part} for part in screened])
@@ -572,6 +649,12 @@ def chat_spe(req: SPEChatRequest):
     context_block = f"Permit: {req.permit_id}\n" f"Available views: {views_list}\n"
     if schema_lines:
         context_block += f"View columns:\n{schema_lines}\n"
+    if req.use_skills and req.must_call_skill_id is not None:
+        offered = get_skill(req.must_call_skill_id)
+        if offered is None or offered.status in ("rejected", "superseded"):
+            raise HTTPException(404, "No usable skill with this id")
+        return _ask_to_call(offered, context_block, req)
+
     user_content = context_block + f"\n{req.question}"
     if req.execution_error:
         user_content += "\n\nThe code from your previous answer failed when it was run.\n"
@@ -588,15 +671,22 @@ def chat_spe(req: SPEChatRequest):
             tools=None,
         )
 
+    service_error: str | None = None
+
     def _synthesize(failed: str) -> Skill | None:
-        new_skill = _synthesize_skill(
-            req.question,
-            failed,
-            schema_lines,
-            req.user_id,
-            req.permit_id,
-            execution_error=req.execution_error,
-        )
+        nonlocal service_error
+        try:
+            new_skill = _synthesize_skill(
+                req.question,
+                failed,
+                schema_lines,
+                req.user_id,
+                req.permit_id,
+                execution_error=req.execution_error,
+            )
+        except SkillServiceError as exc:
+            service_error = str(exc)  # the researcher still gets the primary LLM's answer
+            return None
         if new_skill:
             store_skill(new_skill)
         return new_skill
@@ -624,21 +714,24 @@ def chat_spe(req: SPEChatRequest):
             )
             if req.execution_error and req.refine_skills and settings.skill_refine:
                 # The code that used this skill failed: have it revised for this task.
-                revised = _refine_skill(
-                    skill,
-                    req.question,
-                    req.previous_code or "",
-                    schema_lines,
-                    req.user_id,
-                    req.permit_id,
-                    req.execution_error,
-                )
+                try:
+                    revised = _refine_skill(
+                        skill,
+                        req.question,
+                        req.previous_code or "",
+                        schema_lines,
+                        req.user_id,
+                        req.permit_id,
+                        req.execution_error,
+                    )
+                except SkillServiceError as exc:
+                    revised, service_error = None, str(exc)
                 if revised:
                     store_skill(revised)
                 if revised and revised.skill_id is not None:
                     regression_call = skill.example_call or None
                     skill, source = revised, "refined"
-        elif req.execution_error:
+        elif req.execution_error and req.synthesize_skills:
             skill = _synthesize(req.previous_code or "")
             source = "synthesized" if skill else None
 
@@ -646,7 +739,8 @@ def chat_spe(req: SPEChatRequest):
 
     # An unusable reply escalates to synthesis once. A stored skill that was offered and
     # did not help does not block it; a skill synthesized for this request does.
-    if req.use_skills and source not in ("synthesized", "refined") and is_spe_failure(reply):
+    may_synthesize = req.use_skills and req.synthesize_skills
+    if may_synthesize and source not in ("synthesized", "refined") and is_spe_failure(reply):
         new_skill = _synthesize(reply)
         if new_skill:
             skill, source = new_skill, "synthesized"
@@ -660,6 +754,8 @@ def chat_spe(req: SPEChatRequest):
         skill_source=source,
         skill_code=skill.code if skill else None,
         skill_regression_call=regression_call,
+        skill_example_call=(skill.example_call or None) if skill else None,
+        skill_service_error=service_error,
     )
 
 
@@ -678,9 +774,10 @@ def skills_list(status: str | None = None):
 def skill_feedback(skill_id: int, body: SkillFeedback):
     """Called from an SPE after code that used this skill was run.
 
-    The first successful run validates a candidate skill; a failed run rejects it.
+    The first successful run validates a candidate skill; a failed run rejects it. Code
+    that never called the skill changes nothing.
     """
-    skill = record_outcome(skill_id, body.ok)
+    skill = record_outcome(skill_id, body.ok, body.called)
     if skill is None:
         raise HTTPException(404, "Skill not found")
     log_event(
@@ -690,6 +787,8 @@ def skill_feedback(skill_id: int, body: SkillFeedback):
         details={
             "skill": skill.name,
             "ok": body.ok,
+            "called": body.called,
+            "validation": body.validation,
             "status": skill.status,
             "error": (body.error or "")[:200],
         },

@@ -304,7 +304,7 @@ def test_feedback_validates_a_candidate():
         resp = client.post("/skills/7/feedback", json={"ok": True, "permit_id": "p-001"})
 
     assert resp.status_code == 200
-    mock_record.assert_called_once_with(7, True)
+    mock_record.assert_called_once_with(7, True, True)
     assert resp.json()["status"] == "validated"
     assert mock_log.call_args.args[0] == "llm.skill_feedback"
 
@@ -442,7 +442,14 @@ def test_run_assistant_sends_the_error_back_and_retries(spe):
     assert calls["feedback"] == [
         (
             f"{spe.LLM_GATEWAY_URL}/skills/5/feedback",
-            {"ok": True, "error": None, "permit_id": spe.PERMIT_ID, "user_id": spe.PERMIT_ID},
+            {
+                "ok": True,
+                "error": None,
+                "called": True,
+                "validation": False,
+                "permit_id": spe.PERMIT_ID,
+                "user_id": spe.PERMIT_ID,
+            },
         )
     ]
 
@@ -857,3 +864,204 @@ def test_run_assistant_can_report_a_wrong_answer_and_switch_refinement_off(spe):
     assert sent["execution_error"] == "The result is wrong."
     assert sent["previous_code"] == "df = 1"
     assert sent["refine_skills"] is False
+
+
+# ── A skill is judged for what it does, not for how it is used ────────────────
+
+HELPER = (
+    "def count_rows(engine, pd, view):\n"
+    "    from sqlalchemy import text\n"
+    "    with engine.connect() as conn:\n"
+    "        return pd.read_sql(text(f'SELECT COUNT(*) AS n FROM {view}'), conn)\n"
+)
+CALLS_HELPER = "result = count_rows(engine, pd, 'conditions')"
+
+
+def _with_helper(reply: str, **extra) -> dict:
+    data = {
+        "reply": reply,
+        "skill_id": 5,
+        "skill_name": "count_rows",
+        "skill_source": "synthesized",
+        "skill_code": HELPER,
+        "skill_example_call": CALLS_HELPER,
+    }
+    data.update(extra)
+    return data
+
+
+def _verdicts(calls) -> list[tuple]:
+    return [(f["ok"], f["called"], f["validation"]) for _, f in calls["feedback"]]
+
+
+def test_calls_skill_needs_a_real_call(spe):
+    assert spe.calls_skill(CALLS_HELPER, HELPER)
+    assert not spe.calls_skill(AGGREGATE_CODE, HELPER)
+    assert not spe.calls_skill("# count_rows(engine, pd, 'conditions')\nx = 1", HELPER)
+    # Writing the function out again is not using the skill.
+    assert not spe.calls_skill(HELPER + CALLS_HELPER, HELPER)
+    assert not spe.calls_skill("not python (", HELPER)
+
+
+def test_a_good_skill_survives_a_model_that_ignores_it(spe):
+    """The f02a case: the skill was right, the model repeated its own failing code."""
+    post, calls = _gateway(_with_helper(BROKEN_CODE), {"reply": BROKEN_CODE})
+    namespace = _namespace(spe)
+    with patch.object(spe.requests, "post", side_effect=post):
+        result = spe.run_assistant("count conditions", max_retries=0, namespace=namespace)
+
+    assert result["ok"] is False
+    assert (result["skill_called"], result["asked_again"]) == (False, True)
+    # Validated by its own example call; the failure is logged but not held against it.
+    assert _verdicts(calls) == [(True, True, True), (False, False, False)]
+    assert "result" not in namespace  # the validation ran on a copy
+
+
+def test_the_model_is_asked_once_more_to_call_the_skill(spe):
+    post, calls = _gateway(_with_helper(BROKEN_CODE), {"reply": CALLS_HELPER})
+    namespace = _namespace(spe)
+    with patch.object(spe.requests, "post", side_effect=post):
+        result = spe.run_assistant("count conditions", max_retries=0, namespace=namespace)
+
+    assert result["ok"] is True and result["attempts"] == 1
+    assert (result["skill_called"], result["asked_again"]) == (True, True)
+    second = calls["chat"][1]
+    assert second["must_call_skill_id"] == 5
+    assert second["previous_code"] is None and second["execution_error"] is None
+    assert "result" in namespace
+
+
+def test_a_reply_that_calls_the_skill_is_not_asked_again(spe):
+    post, calls = _gateway(_with_helper(CALLS_HELPER, skill_source="cached"))
+    with patch.object(spe.requests, "post", side_effect=post):
+        result = spe.run_assistant("count conditions", namespace=_namespace(spe))
+    assert result["ok"] is True and result["asked_again"] is False
+    assert len(calls["chat"]) == 1
+    assert _verdicts(calls) == [(True, True, False)]  # a stored skill is not validated again
+
+
+def test_a_skill_that_fails_its_own_example_is_rejected(spe):
+    broken = _with_helper(
+        AGGREGATE_CODE, skill_example_call="result = count_rows(engine, pd, 'no_such_view')"
+    )
+    post, calls = _gateway(broken)
+    with patch.object(spe.requests, "post", side_effect=post):
+        result = spe.run_assistant("count", max_retries=0, namespace=_namespace(spe))
+    assert _verdicts(calls) == [(False, True, True)]
+    # The model did not depend on the broken skill, so its own code still counts.
+    assert result["ok"] is True
+
+
+def test_an_uncalled_skill_keeps_its_status_and_counters():
+    from apps.llm_gateway import skills as store
+
+    candidate = _stored_skill(status="candidate")
+    for ok in (True, False):
+        with (
+            patch.object(store, "get_skill", return_value=candidate),
+            patch.object(store, "engine") as engine,
+        ):
+            result = store.record_outcome(7, ok=ok, called=False)
+        engine.begin.assert_not_called()
+        assert result.status == "candidate"
+
+
+def test_gateway_asks_for_a_call_without_the_earlier_code():
+    primary = MagicMock()
+    primary.chat.return_value = _reply("result = count_by_year(engine, pd, 'conditions', 'd')")
+    with (
+        patch("apps.llm_gateway.main.get_provider", return_value=primary),
+        patch("apps.llm_gateway.main.get_skill", return_value=_stored_skill()),
+        patch("apps.llm_gateway.main.find_matching_skills") as find,
+        patch("apps.llm_gateway.main.log_event"),
+    ):
+        resp = _post({"must_call_skill_id": 7, "previous_code": "SELECT secret_marker"})
+
+    assert resp.status_code == 200 and resp.json()["skill_id"] == 7
+    find.assert_not_called()
+    sent = primary.chat.call_args.kwargs
+    assert OLD_EXAMPLE in sent["system"] and GOOD_SKILL in sent["system"]
+    assert "secret_marker" not in sent["messages"][0]["content"]
+
+
+def test_gateway_does_not_hand_out_a_rejected_skill_by_id():
+    for status in ("rejected", "superseded"):
+        with patch("apps.llm_gateway.main.get_skill", return_value=_stored_skill(status=status)):
+            assert _post({"must_call_skill_id": 7}).status_code == 404
+
+
+def test_an_example_call_may_only_call_the_skill():
+    from apps.llm_gateway.skill_safety import is_safe_example_call
+
+    assert is_safe_example_call(OLD_EXAMPLE, "count_by_year")
+    assert not is_safe_example_call("import os", "count_by_year")
+    assert not is_safe_example_call("x = count_by_year(open('f'), pd)", "count_by_year")
+    assert not is_safe_example_call("x = other(engine)", "count_by_year")
+    assert not is_safe_example_call("x = count_by_year(engine); y = 1", "count_by_year")
+
+
+def test_revalidation_uses_the_example_call_and_respects_reviews():
+    from evaluation.revalidate_skills import revalidate
+
+    skills = [
+        {"id": 1, "status": "rejected", "example_call": "good"},
+        {"id": 2, "status": "validated", "example_call": "bad"},
+        {"id": 3, "status": "rejected", "example_call": "good", "reviewed_by": "r"},
+        {"id": 4, "status": "superseded", "example_call": "good"},
+        {"id": 5, "status": "rejected", "example_call": ""},
+    ]
+    run = lambda skill: None if skill["example_call"] == "good" else "error"  # noqa: E731
+    assert revalidate(skills, run) == {1: "validated", 2: "rejected"}
+
+
+def test_stored_skills_can_be_used_without_writing_new_ones():
+    primary = MagicMock()
+    primary.chat.return_value = _reply("I'm unable to generate this code.")
+    synth = _synth(GOOD_SKILL)
+    with (
+        patch("apps.llm_gateway.main.get_provider", return_value=primary),
+        patch("apps.llm_gateway.main.get_skill_synth_provider", return_value=synth),
+        patch("apps.llm_gateway.main.find_matching_skills", return_value=[]) as find,
+        patch("apps.llm_gateway.main.store_skill") as store,
+    ):
+        for extra in ({}, {"execution_error": "NameError: x"}):
+            assert _post({"synthesize_skills": False, **extra}).json()["skill_id"] is None
+    assert find.call_count == 2  # the library is still searched
+    synth.chat.assert_not_called()
+    store.assert_not_called()
+
+
+def test_an_unreachable_skill_model_is_reported_not_hidden():
+    """No credits left: the researcher still gets an answer, and the caller is told."""
+    down = MagicMock()
+    down.chat.side_effect = RuntimeError("429 - You have no credits remaining")
+    primary = MagicMock()
+    primary.chat.return_value = _reply("df = 1")
+    with (
+        patch("apps.llm_gateway.main.get_provider", return_value=primary),
+        patch("apps.llm_gateway.main.get_skill_synth_provider", return_value=down),
+        patch("apps.llm_gateway.main.find_matching_skills", return_value=[]),
+        patch("apps.llm_gateway.main.log_event") as log,
+    ):
+        resp = _post({"execution_error": "NameError: x"})
+    assert resp.status_code == 200 and resp.json()["reply"] == "df = 1"
+    assert "no credits" in resp.json()["skill_service_error"]
+    assert "llm.skill_synthesis_failed" in [c.args[0] for c in log.call_args_list]
+
+    resp, store, _, _ = _post_failed_run(down)  # the same when a stored skill is revised
+    assert resp.json()["skill_source"] == "cached"
+    assert "no credits" in resp.json()["skill_service_error"]
+    store.assert_not_called()
+
+
+def test_the_evaluation_stops_when_the_skill_model_is_down(tmp_path):
+    questions = [{"id": "q1", "question": "a"}, {"id": "q2", "question": "b"}]
+
+    def ask(question, use_skills):
+        down = question == "b"
+        return {"ok": True, "attempts": 1, "skill_service_error": "no credits" if down else None}
+
+    rows_path = tmp_path / "rows.csv"
+    with pytest.raises(SystemExit, match="q2: stopped.*no credits"):
+        run_arm("skills", questions, ask, rows_path=rows_path)
+    assert [r["question_id"] for r in load_rows(rows_path)] == ["q1"]  # resumes at q2

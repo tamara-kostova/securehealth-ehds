@@ -286,11 +286,16 @@ def next_status_after_run(current: str, ok: bool) -> str:
     return current
 
 
-def record_outcome(skill_id: int, ok: bool) -> Skill | None:
-    """Record that code using this skill ran (ok) or failed in an SPE."""
+def record_outcome(skill_id: int, ok: bool, called: bool = True) -> Skill | None:
+    """Record that code using this skill ran (ok) or failed in an SPE.
+
+    With `called` false, the code that ran never called the skill: the primary model was
+    given it and wrote its own code. That says nothing about the skill, so nothing
+    changes, whether the code worked or not.
+    """
     skill = get_skill(skill_id)
-    if skill is None:
-        return None
+    if skill is None or not called:
+        return skill
     new_status = next_status_after_run(skill.status, ok)
     counter = "success_count" if ok else "failure_count"
     try:

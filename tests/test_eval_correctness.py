@@ -212,7 +212,7 @@ def test_arms_run_the_questions_of_their_role():
     ids = lambda arm: [q["id"] for q in arm_questions(arm, questions)]  # noqa: E731
     assert ids("no_skills") == ["a", "b", "c"]
     assert ids("build") == ["a", "c"]
-    assert ids("skills") == ids("refine") == ids("refine_feedback") == ["b", "c"]
+    assert ids("reuse") == ids("skills") == ids("refine") == ids("refine_feedback") == ["b", "c"]
 
 
 def test_a_wrong_answer_is_reported_once_in_the_feedback_arm_only():
@@ -313,3 +313,34 @@ def test_the_generated_code_is_recorded_for_a_hand_check(tmp_path):
     assert entry["code"] == "total = 7"
     assert set(entry["answer"]) == {"df", "total"}
     assert entry["printed"] == "7\n"
+
+
+def test_answers_inside_a_dictionary_are_found():
+    """The f11a case: the skill returned {"median": ..., "patient_count": ...}."""
+    record = {"median": 11.0, "patient_count": 1115, "view_name": "drugs"}
+    assert judge([pd.DataFrame({"m": [11.0]})], {"result": record}, set(), "") == "variable"
+    assert judge([pd.DataFrame({"m": [12.0]})], {"result": record}, set(), "") == ""
+    mapping = {2019: 12, 2020: 30, 2021: 7}
+    assert judge([PER_YEAR], {"result": mapping}, set(), "") == "variable"
+    assert judge([PER_YEAR], {"result": {"table": PER_YEAR}}, set(), "") == "variable"
+    assert judge([PER_YEAR], {"result": {"a": [1, 2]}}, set(), "") == ""
+
+
+def test_summary_shows_whether_offered_skills_were_called():
+    def ask(question, use_skills):
+        called = question == "a"
+        return {"ok": True, "attempts": 1, "skill_id": 1, "skill_source": "cached"} | {
+            "skill_called": called,
+            "asked_again": not called,
+        }
+
+    questions = [{"id": "q1", "question": "a"}, {"id": "q2", "question": "b"}]
+    rows = run_arm("skills", questions, ask, judge=lambda i, r, o: "variable")
+    assert summarise(rows)["arms"]["skills"]["skill_offered"] == {
+        "n": 2,
+        "asked_again": 1,
+        "called": 1,
+        "called_and_correct": 1,
+        "ignored": 1,
+        "ignored_and_correct": 1,
+    }
