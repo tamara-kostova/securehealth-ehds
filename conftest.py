@@ -11,3 +11,5 @@ os.environ["EMBEDDING_PROVIDER"] = "none"
 os.environ["OPENAI_API_KEY"] = ""
 os.environ["ANTHROPIC_API_KEY"] = ""
 os.environ["DATABASE_URL"] = "postgresql://test:test@127.0.0.1:1/test"
+# Events logged without a session are not written to a database in tests.
+os.environ["AUDIT_DB_WRITES"] = "0"

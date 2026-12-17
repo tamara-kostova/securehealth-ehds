@@ -51,6 +51,8 @@ Researcher
 ### `shared/audit.py`
 `log_event(event_type, actor, resource_id, details)` — the single audit function. Every state transition, container event, notebook save, airlock decision, and LLM tool call writes through this function. All services import it directly.
 
+The `audit.event` table is a hash chain: each row stores a SHA-256 hash of its own content and of the previous row's hash, so a changed, removed or inserted row breaks every later hash. `verify_chain()` (served as `GET /audit/verify` by the permit service) recomputes it. Writers take a Postgres advisory lock so rows are chained in one order. An event logged without a database session is written in a short transaction of its own. The chain cannot show rows removed from the end, or a rewrite of the whole table, unless the head hash is kept somewhere else; each event's stdout log line carries its hash for that.
+
 ### `shared/models.py`
 Pydantic `Permit` model with `DataScope` sub-model. This is the canonical schema — frozen early and shared across all services.
 
@@ -69,7 +71,7 @@ On permit grant, the SPE Provisioner creates a Postgres schema `permit_<id>` con
 The LLM Gateway uses a tool-calling loop: the LLM can only call approved functions (`search_concept`, `estimate_count`, etc.) which call Phase 1 API endpoints. The LLM has no tool that returns row-level data. Concept IDs are only valid when returned by `search_concept` — the LLM cannot fabricate them and have them execute against real data.
 
 ### Docker network isolation
-Each SPE container is connected to its own `--internal` Docker network, and the Postgres container joins that network under the alias `postgres`, so database traffic never crosses a routed network. The container is also started on the default `bridge` network so that its JupyterLab port can be published on the host, which means **outbound internet is not blocked yet**. Blocking it needs either a proxy for JupyterLab with the container on the internal network only, or iptables rules (see the note in `apps/spe_provisioner/provisioner.py`).
+Each SPE container is connected to its own `--internal` Docker network, and the Postgres container joins that network under the alias `postgres`, so database traffic never crosses a routed network. The SPE container is attached to that network and to nothing else, so it has no route to the internet and cannot resolve outside names. Two connections still cross the boundary, and both go through a second container per permit (`apps/spe_provisioner/egress_proxy.py`), which is on the internal network and on the default `bridge`: it publishes the JupyterLab port on the host and forwards port 8006 to the LLM gateway. It forwards those two fixed addresses only, and holds no data and no database credentials.
 
 ## Postgres Schema Layout
 

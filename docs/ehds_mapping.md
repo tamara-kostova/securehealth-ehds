@@ -30,7 +30,7 @@ Article numbers refer to Regulation (EU) 2025/327 as adopted. Output control sit
 | **Art. 68** | Data minimisation — dedicated DB user | `apps/spe_provisioner/projection.py` | 100 | `CREATE USER` with SELECT on permit schema only |
 | **Art. 68** | Data minimisation — CDM-shaped views for OHDSI tools | `apps/spe_provisioner/projection.py` | `cdm_statements()` | Same row filters as the simple views; integer pseudonym; birth month/day, location, provider, visit and source values NULL |
 | **Art. 68** | Writable area confined to one schema | `apps/spe_provisioner/projection.py` | `cdm_statements()` | `GRANT USAGE, CREATE` on `permit_<id>_results` only |
-| **Art. 68** | SPE isolation — database reached over an internal network | `apps/spe_provisioner/provisioner.py` | 57 | Internal Docker network (`--internal`); the container is also on the default bridge, so outbound internet is not blocked yet |
+| **Art. 68** | SPE isolation — database reached over an internal network | `apps/spe_provisioner/provisioner.py` | 57 | The SPE container is on an internal Docker network (`--internal`) only, with no route out; `egress_proxy.py` forwards the JupyterLab port and the LLM gateway, nothing else |
 | **Art. 68** | SPE teardown on permit expiry | `apps/spe_provisioner/provisioner.py` | 116 | `teardown()` — stops container, removes network |
 | **Art. 68** | SPE teardown on permit expiry | `apps/spe_provisioner/projection.py` | 143 | `teardown_projection()` — drops schema and DB user |
 | **Art. 68** | Automatic permit expiry on valid_until | `apps/permit_service/main.py` | lifespan | Background task runs hourly via `_expiry_loop()`, calls `_expire_due()` |
@@ -45,6 +45,7 @@ Article numbers refer to Regulation (EU) 2025/327 as adopted. Output control sit
 | **Art. 73** | Audit log — file downloads | `apps/output_airlock/main.py` | 206 | `log_event("airlock.downloaded", actor=requester, ...)` — requester identified |
 | **Art. 73** | Audit log — LLM tool calls | `apps/llm_gateway/main.py` | 139 | `log_event("llm.tool_call", ...)` |
 | **Art. 73** | Audit log — PII rejections | `apps/llm_gateway/main.py` | 157 | `log_event("llm.pii_rejected", ...)` |
+| **Art. 73** | Audit log — tamper-evident | `shared/audit.py` | 1 | Each row stores a SHA-256 hash of its content and of the previous row's hash; `verify_chain()` / `GET /audit/verify` recompute the chain |
 | **Art. 73** | Single audit function | `shared/audit.py` | 54 | `log_event()` — all services import this; writes to both Python logger and `audit.event` DB table |
 
 ---
