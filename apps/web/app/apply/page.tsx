@@ -4,7 +4,7 @@ import { useState } from "react";
 import { api } from "@/lib/api";
 
 const PURPOSES = ["public_health", "policy", "statistics", "education", "research", "innovation"];
-const ALL_DOMAINS = ["Condition", "Drug", "Measurement", "Visit"];
+const ALL_DOMAINS = ["Condition", "Drug", "Measurement", "Visit", "Person"];
 
 type Step = 1 | 2 | 3;
 

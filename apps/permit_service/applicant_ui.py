@@ -60,7 +60,9 @@ with tab_apply:
             ["public_health", "policy", "statistics", "education", "research", "innovation"],
         )
         domains = st.multiselect(
-            "Data domains", ["Condition", "Drug", "Measurement", "Visit"], default=["Condition"]
+            "Data domains",
+            ["Condition", "Drug", "Measurement", "Visit", "Person"],
+            default=["Condition"],
         )
         concept_ids_raw = st.text_input(
             "Concept IDs (comma-separated integers)",

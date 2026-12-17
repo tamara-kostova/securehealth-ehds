@@ -490,15 +490,15 @@ def test_run_arm_and_summary():
             return {"ok": True, "attempts": 1, "skill_source": "synthesized", "skill_id": 3}
         return {"ok": True, "attempts": 1}
 
-    rows = run_arm("no_skills", questions, ask) + run_arm("skills_cold", questions, ask)
+    rows = run_arm("no_skills", questions, ask) + run_arm("skills", questions, ask)
     summary = summarise(rows)
 
     assert summary["arms"]["no_skills"]["solved"] == 1
-    assert summary["arms"]["skills_cold"]["solved"] == 2
-    assert summary["arms"]["skills_cold"]["skills_synthesized"] == 1
-    comparison = summary["comparisons"]["skills_cold_vs_no_skills"]
-    assert comparison["solved_only_with_skills"] == 1
-    assert comparison["solved_only_without_skills"] == 0
+    assert summary["arms"]["skills"]["solved"] == 2
+    assert summary["arms"]["skills"]["skills_synthesized"] == 1
+    comparison = summary["comparisons"]["skills_vs_no_skills"]
+    assert comparison["solved_only_skills"] == 1
+    assert comparison["solved_only_no_skills"] == 0
 
 
 def test_run_arm_survives_a_crashing_question():
@@ -630,3 +630,230 @@ def test_ask_assistant_shows_the_skill_so_pasted_code_runs(spe):
         reply = spe.ask_assistant("how many condition rows")
     assert reply.index("def count_rows") < reply.index("df = count_rows")
     assert spe.execute_code(spe.extract_code(reply), _namespace(spe)) is None
+
+
+# ── Refining a stored skill ───────────────────────────────────────────────────
+
+REVISED_SKILL = (
+    "from sqlalchemy import text\n\n"
+    "def count_by_year(engine, pd, view_name, date_col, distinct_col=None):\n"
+    "    what = f'COUNT(DISTINCT {distinct_col})' if distinct_col else 'COUNT(*)'\n"
+    "    sql = f'SELECT EXTRACT(YEAR FROM {date_col}) AS yr, {what} AS n "
+    "FROM {view_name} GROUP BY 1 ORDER BY 1'\n"
+    "    with engine.connect() as conn:\n"
+    "        return pd.read_sql(text(sql), conn)\n"
+)
+OLD_EXAMPLE = "df = count_by_year(engine, pd, 'conditions', 'condition_start_date')"
+
+
+def _stored_skill(**kwargs) -> Skill:
+    defaults = dict(
+        name="count_by_year",
+        description="Count records per year.",
+        code=GOOD_SKILL,
+        trigger_keywords=["count", "year"],
+        skill_id=7,
+        status="validated",
+        embedding=[1.0, 0.0],
+        example_call=OLD_EXAMPLE,
+    )
+    defaults.update(kwargs)
+    return Skill(**defaults)
+
+
+def _refiner(payload: dict) -> MagicMock:
+    mock = MagicMock()
+    mock.chat.return_value = _reply(json.dumps(payload))
+    return mock
+
+
+def _post_failed_run(refiner, extra: dict | None = None, stored: Skill | None = None):
+    """A retry after code that used the stored skill failed. Returns (response, store mock)."""
+    primary = MagicMock()
+    primary.chat.return_value = _reply("df = count_by_year(engine, pd, 'drugs', 'd', 'pseudo_id')")
+
+    def store(skill):
+        skill.skill_id = 8
+        return skill
+
+    body = {
+        "previous_code": "df = count_by_year(engine, pd, 'drugs', 'd', distinct='pseudo_id')",
+        "execution_error": "TypeError: unexpected keyword argument 'distinct'",
+    }
+    body.update(extra or {})
+    with (
+        patch("apps.llm_gateway.main.get_provider", return_value=primary),
+        patch("apps.llm_gateway.main.get_skill_synth_provider", return_value=refiner),
+        patch(
+            "apps.llm_gateway.main.find_matching_skills",
+            return_value=[stored or _stored_skill()],
+        ),
+        patch("apps.llm_gateway.main.increment_use_count"),
+        patch("apps.llm_gateway.main.store_skill", side_effect=store) as mock_store,
+        patch("apps.llm_gateway.main.log_event") as mock_log,
+    ):
+        resp = _post(body)
+    return resp, mock_store, primary, [c.args[0] for c in mock_log.call_args_list]
+
+
+def test_a_failed_run_with_a_stored_skill_gets_the_skill_revised():
+    refiner = _refiner(
+        {
+            "description": "Count records or distinct values per year.",
+            "trigger_keywords": ["count", "year", "distinct"],
+            "code": REVISED_SKILL,
+            "example_call": "df = count_by_year(engine, pd, 'drugs', 'd', 'pseudo_id')",
+        }
+    )
+    resp, mock_store, primary, events = _post_failed_run(refiner)
+
+    body = resp.json()
+    assert body["skill_source"] == "refined"
+    assert body["skill_id"] == 8
+    assert "distinct_col" in body["skill_code"]
+    # The old example call comes back so the notebook can check nothing broke.
+    assert body["skill_regression_call"] == OLD_EXAMPLE
+
+    revised = mock_store.call_args.args[0]
+    assert revised.status == "candidate"  # it replaces nothing until it has run
+    assert revised.parent_id == 7
+    assert revised.embedding == [1.0, 0.0]  # found where its parent was found
+    prompt = refiner.chat.call_args.kwargs["messages"][0]["content"]
+    assert "unexpected keyword argument" in prompt and OLD_EXAMPLE in prompt
+    assert "distinct_col" in primary.chat.call_args.kwargs["system"]
+    assert "llm.skill_refined" in events
+
+
+def test_refinement_can_be_switched_off_for_a_request():
+    refiner = _refiner({"code": REVISED_SKILL})
+    resp, mock_store, _, _ = _post_failed_run(refiner, {"refine_skills": False})
+
+    refiner.chat.assert_not_called()
+    mock_store.assert_not_called()
+    assert resp.json()["skill_source"] == "cached"
+    assert resp.json()["skill_regression_call"] is None
+
+
+def test_a_first_request_never_refines():
+    refiner = _refiner({"code": REVISED_SKILL})
+    resp, _, _, _ = _post_failed_run(refiner, {"previous_code": None, "execution_error": None})
+    refiner.chat.assert_not_called()
+    assert resp.json()["skill_source"] == "cached"
+
+
+def test_the_reviser_may_leave_the_skill_unchanged():
+    resp, mock_store, _, _ = _post_failed_run(_refiner({"unchanged": True}))
+    mock_store.assert_not_called()
+    assert resp.json()["skill_source"] == "cached"
+    assert resp.json()["skill_id"] == 7
+
+
+def test_a_revision_must_keep_the_function_name_and_pass_the_safety_check():
+    renamed = REVISED_SKILL.replace("def count_by_year", "def count_things")
+    resp, mock_store, _, events = _post_failed_run(_refiner({"code": renamed}))
+    mock_store.assert_not_called()
+    assert resp.json()["skill_source"] == "cached"
+    assert "llm.skill_rejected" in events
+
+    unsafe = "import os\n" + REVISED_SKILL
+    resp, mock_store, _, events = _post_failed_run(_refiner({"code": unsafe}))
+    mock_store.assert_not_called()
+    assert "llm.skill_rejected" in events
+
+
+def test_a_refinement_that_runs_replaces_its_parent_but_keeps_the_row():
+    from apps.llm_gateway import skills as store
+
+    child = _stored_skill(skill_id=8, status="candidate", parent_id=7)
+    parent = _stored_skill()
+    with (
+        patch.object(store, "get_skill", side_effect=[child, parent]),
+        patch.object(store, "engine") as engine,
+    ):
+        result = store.record_outcome(8, ok=True)
+
+    assert result.status == "validated"
+    statements = [str(c.args[0]) for c in engine.begin().__enter__().execute.call_args_list]
+    retire = [s for s in statements if "superseded" in s]
+    assert len(retire) == 1
+    assert "DELETE" not in " ".join(statements).upper()
+    params = engine.begin().__enter__().execute.call_args_list[-1].args[1]
+    assert params == {"successor": 8, "parent": 7}
+
+
+def test_a_failed_refinement_leaves_its_parent_in_place():
+    from apps.llm_gateway import skills as store
+
+    child = _stored_skill(skill_id=8, status="candidate", parent_id=7)
+    with (
+        patch.object(store, "get_skill", side_effect=[child]),
+        patch.object(store, "engine") as engine,
+        patch.object(store, "supersede") as supersede,
+    ):
+        result = store.record_outcome(8, ok=False)
+
+    assert result.status == "rejected"
+    supersede.assert_not_called()
+    assert engine.begin.called
+
+
+def test_an_approved_parent_is_only_replaced_by_a_reviewer():
+    from apps.llm_gateway import skills as store
+
+    child = _stored_skill(skill_id=8, status="candidate", parent_id=7)
+    with (
+        patch.object(store, "get_skill", side_effect=[child, _stored_skill(status="approved")]),
+        patch.object(store, "engine"),
+        patch.object(store, "supersede") as supersede,
+    ):
+        store.record_outcome(8, ok=True)
+    supersede.assert_not_called()
+
+    with (
+        patch.object(store, "get_skill", return_value=_stored_skill(skill_id=8, parent_id=7)),
+        patch.object(store, "engine"),
+        patch.object(store, "supersede") as supersede,
+    ):
+        store.review_skill(8, approve=True, reviewer="r")
+    supersede.assert_called_once_with(7, 8)
+
+
+def test_superseded_skills_are_not_reusable():
+    assert "superseded" not in reusable_statuses(False)
+    assert "superseded" not in reusable_statuses(True)
+
+
+def test_run_assistant_checks_a_refined_skill_against_the_old_example(spe):
+    helper = "def helper(engine, pd, view):\n    return 1\n"
+    refined = {
+        "reply": "x = helper(engine, pd, 'conditions')",
+        "skill_id": 8,
+        "skill_source": "refined",
+        "skill_code": helper,
+        "skill_regression_call": "old = helper(engine, pd)",  # the old call now breaks
+    }
+    post, calls = _gateway({"reply": BROKEN_CODE, "skill_id": 7}, refined)
+    namespace = _namespace(spe)
+    with patch.object(spe.requests, "post", side_effect=post):
+        result = spe.run_assistant("count conditions", namespace=namespace)
+
+    assert result["ok"] is False
+    assert "no longer runs its original example call" in result["error"]
+    assert calls["feedback"][-1][1]["ok"] is False  # the refinement is reported as failed
+    assert "old" not in namespace  # the check ran on a copy
+
+
+def test_run_assistant_can_report_a_wrong_answer_and_switch_refinement_off(spe):
+    post, calls = _gateway({"reply": AGGREGATE_CODE, "skill_id": None})
+    with patch.object(spe.requests, "post", side_effect=post):
+        spe.run_assistant(
+            "count conditions",
+            namespace=_namespace(spe),
+            refine_skills=False,
+            previous_code="df = 1",
+            problem="The result is wrong.",
+        )
+    sent = calls["chat"][0]
+    assert sent["execution_error"] == "The result is wrong."
+    assert sent["previous_code"] == "df = 1"
+    assert sent["refine_skills"] is False

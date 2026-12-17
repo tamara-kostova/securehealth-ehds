@@ -2,7 +2,7 @@ from datetime import date
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from apps.permit_service.models import PermitDB
@@ -10,6 +10,7 @@ from apps.permit_service.state_machine import IllegalTransitionError, PermitStat
 from shared.audit import log_event
 from shared.db import _settings as _db_settings
 from shared.db import get_db
+from shared.models import PermitDomain
 
 router = APIRouter(prefix="/permits", tags=["permits"])
 
@@ -18,7 +19,9 @@ router = APIRouter(prefix="/permits", tags=["permits"])
 
 
 class DataScopeIn(BaseModel):
-    domains: list[str]
+    # An unknown domain is refused here: the projection would otherwise leave it out
+    # without telling anyone.
+    domains: list[PermitDomain] = Field(min_length=1)
     concept_ids: list[int]
     time_window_from: date
     time_window_until: date

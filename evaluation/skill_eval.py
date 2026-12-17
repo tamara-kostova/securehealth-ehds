@@ -1,29 +1,46 @@
 """
-Does skill synthesis help the small model? A paired evaluation.
+Do skills help the small model on questions it has not seen? A paired evaluation.
 
 The script plays the part of a researcher's notebook. For every question it asks the
 copilot for code, runs the code against the permit's views, and lets the copilot retry
-once with the error message. It does this in three arms, on the same questions:
+once with the error message.
 
-    no_skills    skills switched off
-    skills_cold  skills on; the store starts as it is (new skills get synthesized)
-    skills_warm  skills on, second pass: skills stored in the cold pass are reused
+The questions (questions.json) come in families of three that ask for the same kind of
+analysis: one `library` question, one `heldout` rewording of it, and one `heldout`
+transfer to another view or parameter. Skills are built on the library questions only
+and measured on the held-out ones, so a result shows whether a skill helps on a new
+question and not only whether it is found again for the same one.
+
+    no_skills        skills off, every question (the baseline)
+    build            skills on, library questions: failures make the stronger model
+                     write skills. The skill store is emptied first and saved afterwards.
+    skills           skills on, held-out questions, starting from the saved library.
+                     A stored skill is used as it is.
+    refine           the same, starting from the same saved library, but a stored skill
+                     is revised when the code that used it fails.
+    refine_feedback  as refine, and when an answer runs but is wrong the copilot is told
+                     so once. The evaluation knows this from the reference answer; in a
+                     real SPE it would have to come from the researcher.
 
 A question counts as solved when the generated code runs without an error and its
-result does not carry a person identifier. A solved question is also checked for
-correctness: each question in questions.json has `reference_sql`, run as the permit's
-user on the same views, and the answer the code produced (a variable it defined, or for
-short answers its printed output) must match it (see evaluation/correctness.py).
+result does not carry a person identifier. A database statement that runs longer than
+--statement-timeout (60 seconds) is ended by the database and counts as an error. A solved question is also checked for
+correctness: each question has `reference_sql`, run as the permit's user on the same
+views, and the answer the code produced (a variable it defined, or for short answers its
+printed output) must match it (see evaluation/correctness.py, and check_references.py
+for how the references themselves are checked).
 
-Run it where a notebook would run, with the permit's own database user:
+Run it where a notebook would run, with the permit's own database user. The arms that
+reset the skill store also need the gateway's database:
 
-    PERMIT_ID=<id> DATABASE_URL=<the SPE user's URL> LLM_GATEWAY_URL=http://localhost:8006 \\
+    set -a; . evaluation/results/permit.env; set +a
+    SKILL_STORE_URL=<the gateway's DATABASE_URL> LLM_GATEWAY_URL=http://localhost:8006 \\
         python -m evaluation.skill_eval --out evaluation/results
 
 The gateway must be running with a small primary model (for example LLM_PROVIDER=ollama)
-and a capable SKILL_SYNTH_PROVIDER. The skills arms add skills to the gateway's store, so
-start from an empty store for a clean cold pass. Rows are written as they are produced;
-running the command again resumes an interrupted run (delete the results to start over).
+and a capable SKILL_SYNTH_PROVIDER. Rows are written as they are produced; running the
+command again resumes an interrupted run (delete the results to start over). The skills
+that were in the store before the first run are kept in a backup table.
 """
 
 import argparse
@@ -32,10 +49,49 @@ import csv
 import io
 import json
 import math
+import os
 import signal
 from pathlib import Path
 
-ARMS = ("no_skills", "skills_cold", "skills_warm")
+LIBRARY, HELDOUT = "library", "heldout"
+
+# For each arm: which questions it runs and how the copilot is called.
+ARM_SETTINGS = {
+    "no_skills": {"roles": (LIBRARY, HELDOUT), "use_skills": False, "refine": False},
+    "build": {"roles": (LIBRARY,), "use_skills": True, "refine": False},
+    "skills": {"roles": (HELDOUT,), "use_skills": True, "refine": False},
+    "refine": {"roles": (HELDOUT,), "use_skills": True, "refine": True},
+    "refine_feedback": {
+        "roles": (HELDOUT,),
+        "use_skills": True,
+        "refine": True,
+        "feedback": True,
+    },
+}
+ARMS = tuple(ARM_SETTINGS)
+# Arms that start from the library saved after `build`.
+LIBRARY_ARMS = ("skills", "refine", "refine_feedback")
+LIBRARY_SNAPSHOT = "after_build"
+# Paired comparisons reported in the summary, on the questions both arms ran.
+COMPARISONS = (
+    ("build", "no_skills"),
+    ("skills", "no_skills"),
+    ("refine", "no_skills"),
+    ("refine", "skills"),
+    ("refine_feedback", "skills"),
+)
+WRONG_RESULT = (
+    "The code ran without an error, but its result is wrong: it does not answer the "
+    "question as asked. Check what is being counted and how the rows are grouped."
+)
+
+
+def arm_questions(arm: str, questions: list[dict]) -> list[dict]:
+    """The questions an arm runs. A question without a role runs in every arm."""
+    roles = ARM_SETTINGS.get(arm, {}).get("roles")
+    if not roles:
+        return list(questions)
+    return [q for q in questions if q.get("role") is None or q["role"] in roles]
 
 
 # ── Statistics ────────────────────────────────────────────────────────────────
@@ -62,74 +118,125 @@ def mcnemar_exact(only_a: int, only_b: int) -> float:
     return min(1.0, 2 * tail)
 
 
-def summarise(rows: list[dict]) -> dict:
-    """Success rate per arm and the paired comparison of each skills arm with no_skills."""
-    by_arm: dict[str, dict[str, dict]] = {}
-    for row in rows:
-        by_arm.setdefault(row["arm"], {})[row["question_id"]] = row
-
-    summary: dict = {"arms": {}, "comparisons": {}}
-    for arm, results in by_arm.items():
-        n = len(results)
-        solved = sum(1 for r in results.values() if r["ok"])
-        low, high = wilson(solved, n)
-        summary["arms"][arm] = {
-            "n": n,
-            "solved": solved,
-            "rate": round(solved / n, 3) if n else 0.0,
-            "ci95": [round(low, 3), round(high, 3)],
-            "solved_first_attempt": sum(
-                1 for r in results.values() if r["ok"] and r["attempts"] == 1
-            ),
-            "mean_attempts": round(sum(r["attempts"] for r in results.values()) / n, 2) if n else 0,
-            "skills_synthesized": sum(
-                1 for r in results.values() if r["skill_source"] == "synthesized"
-            ),
-            "skills_reused": sum(1 for r in results.values() if r["skill_source"] == "cached"),
-        }
-        if _judged(results.values()):
-            correct = sum(1 for r in results.values() if r["correct"])
-            c_low, c_high = wilson(correct, n)
-            summary["arms"][arm].update(
-                {
-                    "correct": correct,
-                    "correct_rate": round(correct / n, 3) if n else 0.0,
-                    "correct_ci95": [round(c_low, 3), round(c_high, 3)],
-                }
-            )
-
-    base = by_arm.get("no_skills", {})
-    for arm in ("skills_cold", "skills_warm"):
-        other = by_arm.get(arm, {})
-        shared = sorted(set(base) & set(other))
-        if not shared:
-            continue
-        only_skills = sum(1 for q in shared if other[q]["ok"] and not base[q]["ok"])
-        only_base = sum(1 for q in shared if base[q]["ok"] and not other[q]["ok"])
-        comparison = {
-            "n_paired": len(shared),
-            "solved_only_with_skills": only_skills,
-            "solved_only_without_skills": only_base,
-            "mcnemar_exact_p": round(mcnemar_exact(only_skills, only_base), 4),
-        }
-        if _judged(base[q] for q in shared) and _judged(other[q] for q in shared):
-            c_skills = sum(1 for q in shared if other[q]["correct"] and not base[q]["correct"])
-            c_base = sum(1 for q in shared if base[q]["correct"] and not other[q]["correct"])
-            comparison.update(
-                {
-                    "correct_only_with_skills": c_skills,
-                    "correct_only_without_skills": c_base,
-                    "correct_mcnemar_exact_p": round(mcnemar_exact(c_skills, c_base), 4),
-                }
-            )
-        summary["comparisons"][f"{arm}_vs_no_skills"] = comparison
-    return summary
-
-
 def _judged(rows) -> bool:
     """True when every row was checked for correctness (older rows were not)."""
     rows = list(rows)
     return bool(rows) and all(r.get("correct") is not None for r in rows)
+
+
+def _counts(rows: list[dict]) -> dict:
+    """Solved and correct counts with intervals for one group of rows."""
+    n = len(rows)
+    solved = sum(1 for r in rows if r["ok"])
+    low, high = wilson(solved, n)
+    out = {
+        "n": n,
+        "solved": solved,
+        "rate": round(solved / n, 3) if n else 0.0,
+        "ci95": [round(low, 3), round(high, 3)],
+        "solved_first_attempt": sum(1 for r in rows if r["ok"] and r["attempts"] == 1),
+    }
+    if _judged(rows):
+        correct = sum(1 for r in rows if r["correct"])
+        c_low, c_high = wilson(correct, n)
+        out.update(
+            {
+                "correct": correct,
+                "correct_rate": round(correct / n, 3) if n else 0.0,
+                "correct_ci95": [round(c_low, 3), round(c_high, 3)],
+                "correct_first_attempt": sum(
+                    1 for r in rows if r["correct"] and r["attempts"] == 1
+                ),
+            }
+        )
+    return out
+
+
+def _skill_use(rows: list[dict]) -> list[dict]:
+    """For each skill offered in an arm: how often, and how often the answer was right."""
+    by_skill: dict[str, list[dict]] = {}
+    for row in rows:
+        if row.get("skill_id") not in (None, ""):
+            by_skill.setdefault(str(row["skill_id"]), []).append(row)
+    out = []
+    for skill_id, used in sorted(by_skill.items(), key=lambda kv: -len(kv[1])):
+        entry = {
+            "skill_id": skill_id,
+            "uses": len(used),
+            "solved": sum(1 for r in used if r["ok"]),
+            "sources": sorted({r["skill_source"] for r in used if r["skill_source"]}),
+        }
+        if _judged(used):
+            entry["correct"] = sum(1 for r in used if r["correct"])
+        out.append(entry)
+    return out
+
+
+def summarise(rows: list[dict]) -> dict:
+    """Solved and correct rates per arm, and paired comparisons between arms."""
+    by_arm: dict[str, dict[str, dict]] = {}
+    for row in rows:
+        by_arm.setdefault(row["arm"], {})[row["question_id"]] = row
+
+    summary: dict = {"arms": {}, "comparisons": {}, "skill_use": {}}
+    for arm, results in by_arm.items():
+        arm_rows = list(results.values())
+        n = len(arm_rows)
+        entry = _counts(arm_rows)
+        entry.update(
+            {
+                "mean_attempts": round(sum(r["attempts"] for r in arm_rows) / n, 2) if n else 0,
+                "skills_synthesized": sum(
+                    1 for r in arm_rows if r["skill_source"] == "synthesized"
+                ),
+                "skills_reused": sum(1 for r in arm_rows if r["skill_source"] == "cached"),
+                "skills_refined": sum(1 for r in arm_rows if r["skill_source"] == "refined"),
+            }
+        )
+        variants = sorted({r.get("variant") or "" for r in arm_rows} - {""})
+        if variants:
+            entry["by_variant"] = {
+                v: _counts([r for r in arm_rows if r.get("variant") == v]) for v in variants
+            }
+        ranked = [r for r in arm_rows if r.get("in_order") is not None]
+        if ranked:
+            entry["ranking_questions"] = {
+                "n": len(ranked),
+                "correct": sum(1 for r in ranked if r["correct"]),
+                "correct_and_in_rank_order": sum(1 for r in ranked if r["in_order"]),
+            }
+        summary["arms"][arm] = entry
+        use = _skill_use(arm_rows)
+        if use:
+            summary["skill_use"][arm] = use
+
+    for arm, base_arm in COMPARISONS:
+        other, base = by_arm.get(arm, {}), by_arm.get(base_arm, {})
+        shared = sorted(set(base) & set(other))
+        if not shared:
+            continue
+        only_arm = sum(1 for q in shared if other[q]["ok"] and not base[q]["ok"])
+        only_base = sum(1 for q in shared if base[q]["ok"] and not other[q]["ok"])
+        comparison = {
+            "n_paired": len(shared),
+            f"solved_only_{arm}": only_arm,
+            f"solved_only_{base_arm}": only_base,
+            "mcnemar_exact_p": round(mcnemar_exact(only_arm, only_base), 4),
+        }
+        if _judged(base[q] for q in shared) and _judged(other[q] for q in shared):
+            c_arm = sum(1 for q in shared if other[q]["correct"] and not base[q]["correct"])
+            c_base = sum(1 for q in shared if base[q]["correct"] and not other[q]["correct"])
+            comparison.update(
+                {
+                    f"correct_{arm}": sum(1 for q in shared if other[q]["correct"]),
+                    f"correct_{base_arm}": sum(1 for q in shared if base[q]["correct"]),
+                    f"correct_only_{arm}": c_arm,
+                    f"correct_only_{base_arm}": c_base,
+                    "correct_mcnemar_exact_p": round(mcnemar_exact(c_arm, c_base), 4),
+                }
+            )
+        summary["comparisons"][f"{arm}_vs_{base_arm}"] = comparison
+    return summary
 
 
 # ── Running ───────────────────────────────────────────────────────────────────
@@ -146,14 +253,23 @@ def _raise_timeout(signum, frame):
 FIELDS = [
     "arm",
     "question_id",
+    "family",
+    "role",
+    "variant",
     "ok",
     "correct",
     "match_source",
+    "in_order",
     "attempts",
+    "feedback",
     "skill_source",
     "skill_id",
     "error",
 ]
+
+
+def _optional_bool(value):
+    return None if value in (None, "") else value == "True"
 
 
 def load_rows(path: Path) -> list[dict]:
@@ -166,10 +282,61 @@ def load_rows(path: Path) -> list[dict]:
         row["ok"] = row["ok"] == "True"
         row["attempts"] = int(row["attempts"] or 0)
         # Rows written before correctness was checked have no "correct" value.
-        correct = row.get("correct")
-        row["correct"] = None if correct in (None, "") else correct == "True"
+        row["correct"] = _optional_bool(row.get("correct"))
+        row["in_order"] = _optional_bool(row.get("in_order"))
+        row["feedback"] = row.get("feedback") == "True"
         row["match_source"] = row.get("match_source") or ""
     return rows
+
+
+def _guarded(call, timeout_s: int, printed: io.StringIO) -> dict:
+    """Run one copilot call with a time limit, keeping what the generated code prints."""
+    signal.signal(signal.SIGALRM, _raise_timeout)
+    signal.alarm(timeout_s)
+    try:
+        # The generated code often prints whole tables; keep them out of the log, but
+        # keep them for the judge, which may find a short answer there.
+        with contextlib.redirect_stdout(printed):
+            return call()
+    except _Timeout:
+        return {"ok": False, "attempts": 0, "error": f"timed out after {timeout_s}s"}
+    except Exception as exc:  # a crash in one question must not stop the run
+        return {"ok": False, "attempts": 0, "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        signal.alarm(0)
+
+
+def answer_preview(result: dict, limit: int = 400) -> dict[str, str]:
+    """The tables and single values the generated code left behind, shortened for reading."""
+    before = result.get("before", set())
+    preview = {}
+    for name, value in result.get("namespace", {}).items():
+        if name in before or name.startswith("_") or callable(value):
+            continue
+        kind = type(value).__name__
+        if kind in ("DataFrame", "Series"):
+            preview[name] = f"{kind}{value.shape}\n{value.head(5).to_string()}"[:limit]
+        elif isinstance(value, (int, float, str, list, tuple)) or hasattr(value, "item"):
+            preview[name] = repr(value)[:limit]
+    return preview
+
+
+def _record_code(path: Path, row: dict, result: dict, printed: str, first_code: str | None):
+    """Append what was run for one question, so a verdict can be checked by hand."""
+    entry = {
+        "arm": row["arm"],
+        "question_id": row["question_id"],
+        "ok": row["ok"],
+        "correct": row["correct"],
+        "skill_id": row["skill_id"],
+        "code": result.get("code"),
+        "code_before_feedback": first_code,
+        "answer": answer_preview(result),
+        "printed": printed[:600],
+        "error": result.get("error"),
+    }
+    with open(path, "a") as fh:
+        fh.write(json.dumps(entry, default=str) + "\n")
 
 
 def run_arm(
@@ -180,56 +347,80 @@ def run_arm(
     rows_path: Path | None = None,
     done: set | None = None,
     judge=None,
+    report_wrong=None,
 ) -> list[dict]:
-    """Run every question in one arm.
+    """Run one arm on the questions that belong to it (see ARM_SETTINGS).
 
     `ask(question, use_skills)` must return the dict that spe_startup.run_assistant
     returns. It is a parameter so the loop can be tested without a gateway.
 
-    With `judge(item, result, stdout)`, a solved question is checked for correctness:
-    the judge returns where it found a correct answer ("variable" or "output"), or ""
-    when it found none. Without a judge, `correct` is left empty.
-
     With `rows_path`, each row is appended to that CSV as soon as it is known, and
     questions listed in `done` (as (arm, question_id)) are skipped, so an interrupted
-    run can be resumed.
+    run can be resumed. The generated code and a preview of its answer go to
+    skill_eval_code.jsonl next to it.
+
+    With `judge(item, result, stdout)`, a solved question is checked for correctness:
+    the judge returns where it found a correct answer ("variable" or "output"), or ""
+    when it found none. It may return a pair (where, in_order) for questions that ask
+    for a ranking. Without a judge, `correct` is left empty.
+
+    With `report_wrong(item, result)`, in an arm whose settings say `feedback`, an
+    answer that ran but was judged wrong is reported to the copilot once, and the new
+    answer is the one that counts.
     """
-    use_skills = arm != "no_skills"
+    settings = ARM_SETTINGS.get(arm, {})
+    use_skills = settings.get("use_skills", arm != "no_skills")
     rows = []
-    for item in questions:
+    for item in arm_questions(arm, questions):
         if done and (arm, item["id"]) in done:
             continue
-        signal.signal(signal.SIGALRM, _raise_timeout)
-        signal.alarm(timeout_s)
         printed = io.StringIO()
-        try:
-            # The generated code often prints whole tables; keep them out of the log,
-            # but keep them for the judge, which may find a short answer there.
-            with contextlib.redirect_stdout(printed):
-                result = ask(item["question"], use_skills)
-        except _Timeout:
-            result = {"ok": False, "attempts": 0, "error": f"timed out after {timeout_s}s"}
-        except Exception as exc:  # a crash in one question must not stop the run
-            result = {"ok": False, "attempts": 0, "error": f"{type(exc).__name__}: {exc}"}
-        finally:
-            signal.alarm(0)
+        result = _guarded(lambda item=item: ask(item["question"], use_skills), timeout_s, printed)
         ok = bool(result.get("ok"))
-        correct, match_source = None, ""
+        attempts = int(result.get("attempts") or 0)
+
+        def _judge(result, printed):
+            if not result.get("ok"):
+                return "", None
+            try:
+                verdict = judge(item, result, printed.getvalue())
+            except Exception as exc:  # a judging bug must not stop the run
+                print(f"[{arm}] {item['id']}: judge failed: {exc}", flush=True)
+                return "", None
+            return verdict if isinstance(verdict, tuple) else (verdict, None)
+
+        correct, match_source, in_order, feedback = None, "", None, False
+        first_code = None
         if judge is not None:
-            match_source = ""
-            if ok:
-                try:
-                    match_source = judge(item, result, printed.getvalue())
-                except Exception as exc:  # a judging bug must not stop the run
-                    print(f"[{arm}] {item['id']}: judge failed: {exc}", flush=True)
+            match_source, in_order = _judge(result, printed)
+            if ok and not match_source and settings.get("feedback") and report_wrong:
+                feedback = True
+                first_code = result.get("code")
+                printed = io.StringIO()
+                first_skill = (result.get("skill_id"), result.get("skill_source"))
+                result = _guarded(
+                    lambda item=item, result=result: report_wrong(item, result),
+                    timeout_s,
+                    printed,
+                )
+                ok = bool(result.get("ok"))
+                attempts += int(result.get("attempts") or 0)
+                if result.get("skill_id") is None:
+                    result["skill_id"], result["skill_source"] = first_skill
+                match_source, in_order = _judge(result, printed)
             correct = bool(match_source)
         row = {
             "arm": arm,
             "question_id": item["id"],
+            "family": item.get("family", ""),
+            "role": item.get("role", ""),
+            "variant": item.get("variant", ""),
             "ok": ok,
             "correct": correct,
             "match_source": match_source,
-            "attempts": int(result.get("attempts") or 0),
+            "in_order": in_order,
+            "attempts": attempts,
+            "feedback": feedback,
             "skill_source": result.get("skill_source") or "",
             "skill_id": result.get("skill_id") or "",
             "error": (result.get("error") or "")[:300],
@@ -242,10 +433,19 @@ def run_arm(
                 writer = csv.DictWriter(fh, fieldnames=FIELDS)
                 if new_file:
                     writer.writeheader()
-                writer.writerow(row)
+                writer.writerow({k: ("" if v is None else v) for k, v in row.items()})
+            _record_code(
+                rows_path.with_name("skill_eval_code.jsonl"),
+                row,
+                result,
+                printed.getvalue(),
+                first_code,
+            )
         status = "ok" if row["ok"] else "FAILED"
         if row["ok"] and correct is not None:
             status += ", correct" if correct else ", WRONG"
+        if feedback:
+            status += " (after being told the first answer was wrong)"
         print(f"[{arm}] {item['id']}: {status}", flush=True)
     return rows
 
@@ -264,43 +464,105 @@ def main() -> None:
     parser.add_argument("--arms", nargs="+", default=list(ARMS), choices=ARMS)
     parser.add_argument("--max-retries", type=int, default=1)
     parser.add_argument("--timeout", type=int, default=300, help="seconds per question")
+    parser.add_argument(
+        "--statement-timeout",
+        type=int,
+        default=60,
+        help="seconds one database statement of the generated code may run",
+    )
+    parser.add_argument(
+        "--store-url",
+        default=os.environ.get("SKILL_STORE_URL"),
+        help="the gateway's database, to empty, save and restore the skill store "
+        "(default: $SKILL_STORE_URL)",
+    )
     args = parser.parse_args()
 
     # Importing spe_startup connects to DATABASE_URL and reads the permit's views,
     # exactly as a notebook kernel does.
     import pandas as pd
-    from sqlalchemy import text
+    from sqlalchemy import event, text
 
     import spe_startup as spe
+    from evaluation import skill_store
     from evaluation.correctness import judge as judge_answer
-    from evaluation.correctness import reference_frames
+    from evaluation.correctness import ranked_in_order, reference_frames
 
     if not spe.available_views:
         raise SystemExit("No views visible. Set DATABASE_URL to the permit's SPE user.")
+    needs_store = [a for a in args.arms if a == "build" or a in LIBRARY_ARMS]
+    if needs_store and not args.store_url:
+        raise SystemExit(
+            f"The arms {', '.join(needs_store)} reset the skill store. Give the gateway's "
+            "database with --store-url or SKILL_STORE_URL."
+        )
 
-    def ask(question: str, use_skills: bool) -> dict:
-        namespace = {
+    # Generated code sometimes joins every view to every other and never finishes. The
+    # per-question alarm cannot interrupt a query that is waiting on the database, so the
+    # database ends it, and the code fails like any other code that raises an error.
+    @event.listens_for(spe.engine, "connect")
+    def _limit_statements(dbapi_connection, _record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute(f"SET statement_timeout = {int(args.statement_timeout) * 1000}")
+        cursor.close()
+        dbapi_connection.commit()
+
+    spe.engine.dispose()  # connections opened before the listener was added
+
+    def new_namespace() -> dict:
+        return {
             "engine": spe.engine,
             "pd": pd,
             "text": text,
             "available_views": list(spe.available_views),
         }
+
+    def make_ask(refine: bool):
+        def ask(question: str, use_skills: bool) -> dict:
+            namespace = new_namespace()
+            before = set(namespace)
+            result = spe.run_assistant(
+                question,
+                use_skills=use_skills,
+                max_retries=args.max_retries,
+                namespace=namespace,
+                refine_skills=refine,
+            )
+            return {**result, "namespace": namespace, "before": before}
+
+        return ask
+
+    def report_wrong(item: dict, result: dict) -> dict:
+        # A fresh namespace, so the wrong answer's variables are not judged again.
+        namespace = new_namespace()
         before = set(namespace)
-        result = spe.run_assistant(
-            question, use_skills=use_skills, max_retries=args.max_retries, namespace=namespace
+        again = spe.run_assistant(
+            item["question"],
+            use_skills=True,
+            max_retries=0,
+            namespace=namespace,
+            refine_skills=True,
+            previous_code=result.get("code"),
+            problem=WRONG_RESULT,
         )
-        return {**result, "namespace": namespace, "before": before}
+        return {**again, "namespace": namespace, "before": before}
 
     questions = json.loads(Path(args.questions).read_text())
     # The reference answers, computed once with the permit's own user and views.
     with spe.engine.connect() as conn:
         references = {item["id"]: reference_frames(conn, item) for item in questions}
 
-    def judge(item: dict, result: dict, stdout: str) -> str:
+    def judge(item: dict, result: dict, stdout: str):
         refs = references.get(item["id"])
         if not refs:
             return ""
-        return judge_answer(refs, result.get("namespace", {}), result.get("before", set()), stdout)
+        namespace, before = result.get("namespace", {}), result.get("before", set())
+        where = judge_answer(refs, namespace, before, stdout)
+        top_n = item.get("top_n")
+        if not top_n or top_n.get("drop_by"):
+            return where
+        in_order = bool(where) and ranked_in_order(refs, namespace, before, top_n["by"])
+        return where, in_order
 
     out_dir = Path(args.out)
     rows_path = out_dir / "skill_eval_rows.csv"
@@ -309,15 +571,31 @@ def main() -> None:
     if done:
         print(f"Resuming: {len(done)} question runs already recorded in {rows_path}")
     for arm in args.arms:
+        todo = [q for q in arm_questions(arm, questions) if (arm, q["id"]) not in done]
+        if not todo:
+            continue
+        started = any(a == arm for a, _ in done)
+        if arm == "build" and not started:
+            skill_store.backup_once(args.store_url)
+            skill_store.clear(args.store_url)
+            print("[build] skill store emptied (earlier skills are in the backup table)")
+        if arm in LIBRARY_ARMS and not started:
+            count = skill_store.restore(args.store_url, LIBRARY_SNAPSHOT)
+            print(f"[{arm}] skill store reset to the library built by `build` ({count} skills)")
         rows += run_arm(
             arm,
             questions,
-            ask,
+            make_ask(ARM_SETTINGS[arm]["refine"]),
             timeout_s=args.timeout,
             rows_path=rows_path,
             done=done,
             judge=judge,
+            report_wrong=report_wrong,
         )
+        if arm == "build":
+            count = skill_store.snapshot(args.store_url, LIBRARY_SNAPSHOT)
+            print(f"[build] library saved ({count} skills)")
+        skill_store.export(args.store_url, out_dir / f"skills_after_{arm}.json")
     summary = write_summary(rows, out_dir)
     print(json.dumps(summary, indent=2))
 

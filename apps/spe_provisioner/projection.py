@@ -3,7 +3,8 @@ Phase 3.5 — Permit-scoped Postgres projection.
 
 For each granted permit this module creates a Postgres schema containing views
 that expose ONLY the data the permit covers:
-  - Only the permitted domains (Condition, Drug, Measurement)
+  - Only the permitted domains (Condition, Drug, Measurement, Visit, and Person for
+    sex and year of birth)
   - Only patients who have one of the permitted concepts
   - Only rows within the permit's time window
   - person_id is NULL (anonymized) or md5(person_id || salt) (pseudonymized)
@@ -36,17 +37,26 @@ DOMAIN_TABLE = {
     "Condition": "condition_occurrence",
     "Drug": "drug_exposure",
     "Measurement": "measurement",
+    "Visit": "visit_occurrence",
 }
 DOMAIN_CONCEPT_COL = {
     "Condition": "condition_concept_id",
     "Drug": "drug_concept_id",
     "Measurement": "measurement_concept_id",
+    "Visit": "visit_concept_id",
 }
 DOMAIN_DATE_COL = {
     "Condition": "condition_start_date",
     "Drug": "drug_exposure_start_date",
     "Measurement": "measurement_date",
+    "Visit": "visit_start_date",
 }
+# Columns a simple view exposes besides the pseudonym, the concept and the date.
+DOMAIN_EXTRA_COLS = {"Visit": ["visit_end_date"]}
+# Demographics of the permitted patients. Not an event table: it has no concept filter
+# and no time window, and it adds no patients of its own unless it is the only domain.
+PERSON_DOMAIN = "Person"
+PERSON_COLUMNS = ["gender_concept_id", "year_of_birth"]
 
 
 def schema_name(permit_id: str) -> str:
@@ -218,7 +228,9 @@ def cdm_statements(
 
     event_selects = []
     for domain in domains:
-        if domain not in DOMAIN_TABLE:
+        # Visits have a simple view only: the CDM views blank visit links, and a visit
+        # table would need a visit pseudonym of its own.
+        if domain not in DOMAIN_TABLE or DOMAIN_TABLE[domain] not in CDM_DOMAIN_COLUMNS:
             continue
         table = DOMAIN_TABLE[domain]
         concept_col = DOMAIN_CONCEPT_COL[domain]
@@ -315,6 +327,9 @@ def create_projection(permit: PermitDB, db: Session, salt: str) -> tuple[str, st
             _patient_parts.append(f"SELECT DISTINCT person_id FROM cdm.{_table}")
     if _patient_parts:
         patient_subquery = " UNION ".join(_patient_parts)
+    elif PERSON_DOMAIN in domains and not cids_sql:
+        # Demographics alone, with no cohort restriction: every person.
+        patient_subquery = "SELECT person_id FROM cdm.person"
     else:
         patient_subquery = "SELECT NULL::bigint AS person_id WHERE FALSE"
 
@@ -353,15 +368,26 @@ END $$""",
             if cids_sql
             else ""
         )
+        extra = "".join(f",\n    {col}" for col in DOMAIN_EXTRA_COLS.get(domain, []))
         stmts.append(f"""CREATE OR REPLACE VIEW {schema}.{view} AS
   SELECT
     {person_col},
     {concept_col},
-    {date_col}
+    {date_col}{extra}
   FROM cdm.{table}
   WHERE person_id IN ({patient_subquery})
     AND {date_col} BETWEEN '{time_from}' AND '{time_until}'
     {concept_filter}""")
+
+    if PERSON_DOMAIN in domains:
+        # Sex and year of birth only: no month or day of birth, location or source values.
+        person_columns = ",\n    ".join(PERSON_COLUMNS)
+        stmts.append(f"""CREATE OR REPLACE VIEW {schema}.persons AS
+  SELECT
+    {person_col},
+    {person_columns}
+  FROM cdm.person
+  WHERE person_id IN ({patient_subquery})""")
 
     stmts += [
         f"GRANT USAGE ON SCHEMA {schema} TO {user}",

@@ -135,6 +135,9 @@ class SPEChatRequest(BaseModel):
     # Set by the notebook helper when the code from an earlier reply failed to run.
     previous_code: str | None = None
     execution_error: str | None = None
+    # False keeps a stored skill as it is even when the code that used it failed (used
+    # to measure the effect of refinement).
+    refine_skills: bool = True
 
 
 class ChatResponse(BaseModel):
@@ -144,10 +147,13 @@ class ChatResponse(BaseModel):
     # code ran with POST /skills/{skill_id}/feedback.
     skill_id: int | None = None
     skill_name: str | None = None
-    skill_source: str | None = None  # "cached" or "synthesized"
+    skill_source: str | None = None  # "cached", "synthesized" or "refined"
     # The skill's source. The notebook helper defines it in the kernel before running
     # the reply, because the primary LLM is told to call it, not to write it out.
     skill_code: str | None = None
+    # For a refined skill: the example call of the skill it revises. The notebook helper
+    # runs it first, and a refinement that breaks it is reported as failed.
+    skill_regression_call: str | None = None
 
 
 class SkillFeedback(BaseModel):
@@ -175,6 +181,8 @@ class SkillOut(BaseModel):
     success_count: int
     failure_count: int
     reviewed_by: str | None
+    parent_id: int | None = None
+    superseded_by: int | None = None
 
 
 def _skill_out(skill: Skill) -> SkillOut:
@@ -190,6 +198,8 @@ def _skill_out(skill: Skill) -> SkillOut:
         success_count=skill.success_count,
         failure_count=skill.failure_count,
         reviewed_by=skill.reviewed_by,
+        parent_id=skill.parent_id,
+        superseded_by=skill.superseded_by,
     )
 
 
@@ -288,6 +298,126 @@ def _synthesize_skill(
             actor=user_id,
             resource_id=permit_id,
             details={"error": str(exc)[:200]},
+        )
+        return None
+
+
+# ── Skill refinement ──────────────────────────────────────────────────────────
+
+_SKILL_REFINE_SYSTEM = _SKILL_SYNTH_SYSTEM + """
+
+This time you are REVISING a stored helper function, not writing a new one. Code that
+called it failed, or returned a wrong result, on a new task.
+- Keep the function name.
+- Keep every existing parameter working with the same meaning. Add a new parameter only
+  with a default value that keeps the old behaviour, so earlier calls still run.
+- Make the function handle the new task as well as the task it was written for.
+- If the function is correct and the caller simply used it wrongly, do not change it:
+  return {"unchanged": true}."""
+
+_FUNCTION_NAME = re.compile(r"^def\s+([A-Za-z_]\w*)\s*\(", re.MULTILINE)
+
+
+def _function_name(code: str) -> str | None:
+    match = _FUNCTION_NAME.search(code or "")
+    return match.group(1) if match else None
+
+
+def _refine_skill(
+    old: Skill,
+    question: str,
+    failed_code: str,
+    schema_info: str,
+    user_id: str,
+    permit_id: str,
+    execution_error: str,
+) -> Skill | None:
+    """Ask the skill-synthesis LLM to revise a stored skill that just failed.
+
+    Returns the revision as a new candidate skill that points at `old`, or None when the
+    model leaves the skill unchanged or the revision is unusable. The stored skill is
+    not touched here: the revision replaces it only after it has run (see
+    skills.record_outcome).
+    """
+    import json as _json
+
+    prompt = (
+        "A stored helper function was given to a smaller LLM for a new task, and the "
+        "resulting code did not work.\n\n"
+        f"STORED FUNCTION ({old.description}):\n{old.code}\n\n"
+        f"HOW IT IS CALLED FOR THE TASK IT WAS WRITTEN FOR:\n{old.example_call or 'not recorded'}\n\n"
+        f"NEW TASK:\n{question}\n\n"
+        f"CODE THAT WAS RUN FOR THE NEW TASK:\n{failed_code or 'not available'}\n\n"
+        f"WHAT WENT WRONG:\n{execution_error}\n\n"
+        f"View schema context:\n{schema_info or 'not provided'}\n\n"
+        "Return ONLY this JSON (no markdown):\n"
+        '{"description": "one sentence", "trigger_keywords": ["kw1", "kw2"], '
+        '"code": "def same_name(engine, pd, ...):\\n    ...", '
+        '"example_call": "result = same_name(engine, pd, <arguments for the NEW task>)"}\n'
+        'or {"unchanged": true} if the function does not need to change.'
+    )
+
+    def _discard(reasons: list[str]) -> None:
+        log_event(
+            "llm.skill_rejected",
+            actor=user_id,
+            resource_id=permit_id,
+            details={"skill": old.name, "stage": "refinement", "reasons": reasons[:5]},
+        )
+
+    try:
+        response = get_skill_synth_provider().chat(
+            messages=[{"role": "user", "content": prompt}],
+            system=_SKILL_REFINE_SYSTEM,
+        )
+        raw = response.content.strip()
+        raw = re.sub(r"^```[a-z]*\n?", "", raw)
+        raw = re.sub(r"\n?```$", "", raw.strip())
+        data = _json.loads(raw)
+        if data.get("unchanged") or not data.get("code"):
+            return None
+        code = data["code"]
+        name = _function_name(old.code)
+        if name is None or _function_name(code) != name:
+            _discard(["the revision does not keep the function name"])
+            return None
+        if code.strip() == old.code.strip():
+            return None
+        problems = check_skill_code(code)
+        if problems:
+            _discard(problems)
+            return None
+        revised = Skill(
+            name=old.name,
+            description=str(data.get("description") or old.description),
+            code=code,
+            trigger_keywords=data.get("trigger_keywords") or old.trigger_keywords,
+            status="candidate",
+            source_provider=settings.skill_synth_provider,
+            parent_id=old.skill_id,
+            # It is found for the questions its parent was found for: it takes its place.
+            embedding=old.embedding,
+        )
+        example = str(data.get("example_call") or "").strip()
+        if "\n" not in example and name in example and len(example) <= 300:
+            revised.example_call = example
+        log_event(
+            "llm.skill_refined",
+            actor=user_id,
+            resource_id=permit_id,
+            details={
+                "skill": old.name,
+                "parent_id": old.skill_id,
+                "synth_provider": settings.skill_synth_provider,
+            },
+        )
+        return revised
+    except Exception as exc:
+        log_event(
+            "llm.skill_synthesis_failed",
+            actor=user_id,
+            resource_id=permit_id,
+            details={"stage": "refinement", "error": str(exc)[:200]},
         )
         return None
 
@@ -418,6 +548,9 @@ def chat_spe(req: SPEChatRequest):
          matches, the synthesis LLM writes one before the primary LLM answers.
       3. If the primary LLM's reply is unusable, the synthesis LLM writes a skill and
          the primary LLM answers again with it.
+      4. If the caller reports that earlier code failed and a stored skill does match,
+         the synthesis LLM revises that skill (unless refine_skills is false). The
+         revision replaces the stored skill once it has run successfully.
     """
     screened = [req.question, req.execution_error or "", req.previous_code or ""]
     pii = _check_messages_for_pii([{"content": part} for part in screened])
@@ -470,6 +603,7 @@ def chat_spe(req: SPEChatRequest):
 
     skill: Skill | None = None
     source: str | None = None
+    regression_call: str | None = None
 
     if req.use_skills:
         matching = find_matching_skills(
@@ -488,6 +622,22 @@ def chat_spe(req: SPEChatRequest):
                 resource_id=req.permit_id,
                 details={"skill": skill.name, "source": "cached"},
             )
+            if req.execution_error and req.refine_skills and settings.skill_refine:
+                # The code that used this skill failed: have it revised for this task.
+                revised = _refine_skill(
+                    skill,
+                    req.question,
+                    req.previous_code or "",
+                    schema_lines,
+                    req.user_id,
+                    req.permit_id,
+                    req.execution_error,
+                )
+                if revised:
+                    store_skill(revised)
+                if revised and revised.skill_id is not None:
+                    regression_call = skill.example_call or None
+                    skill, source = revised, "refined"
         elif req.execution_error:
             skill = _synthesize(req.previous_code or "")
             source = "synthesized" if skill else None
@@ -496,7 +646,7 @@ def chat_spe(req: SPEChatRequest):
 
     # An unusable reply escalates to synthesis once. A stored skill that was offered and
     # did not help does not block it; a skill synthesized for this request does.
-    if req.use_skills and source != "synthesized" and is_spe_failure(reply):
+    if req.use_skills and source not in ("synthesized", "refined") and is_spe_failure(reply):
         new_skill = _synthesize(reply)
         if new_skill:
             skill, source = new_skill, "synthesized"
@@ -509,6 +659,7 @@ def chat_spe(req: SPEChatRequest):
         skill_name=skill.name if skill else None,
         skill_source=source,
         skill_code=skill.code if skill else None,
+        skill_regression_call=regression_call,
     )
 
 

@@ -107,25 +107,58 @@ def _same_rows(answer_cols: list[list], reference_cols: list[list]) -> bool:
     )
 
 
-def frame_matches(answer: pd.DataFrame, reference: pd.DataFrame) -> bool:
-    """True when `answer` holds the reference table (see the module docstring)."""
+def matching_columns(answer: pd.DataFrame, reference: pd.DataFrame) -> tuple | None:
+    """Which column of `answer` holds each reference column, or None when it does not match.
+
+    See the module docstring for what counts as a match.
+    """
     if answer.shape[0] != reference.shape[0] or answer.shape[1] < reference.shape[1]:
-        return False
+        return None
     if reference.shape[1] == 0:
-        return True
+        return ()
     a_cols = _columns(answer)
     r_cols = _columns(reference)
     options = []
     for r_col in r_cols:
         found = [j for j, a_col in enumerate(a_cols) if _same_values(a_col, r_col)]
         if not found:
-            return False
+            return None
         options.append(found)
     for pairing in itertools.islice(itertools.product(*options), MAX_PAIRINGS):
         if len(set(pairing)) != len(pairing):
             continue
         if _same_rows([a_cols[j] for j in pairing], r_cols):
-            return True
+            return pairing
+    return None
+
+
+def frame_matches(answer: pd.DataFrame, reference: pd.DataFrame) -> bool:
+    """True when `answer` holds the reference table (see the module docstring)."""
+    return matching_columns(answer, reference) is not None
+
+
+def ranked_in_order(references: list[pd.DataFrame], namespace: dict, before: set, by: str) -> bool:
+    """For a ranking question: is a correct answer also sorted from highest to lowest?
+
+    Correctness itself ignores row order. This is reported next to it for questions that
+    ask for a "top N", where a reader expects the largest first. Only answers left in a
+    variable can be checked. `by` is the reference column the ranking is on.
+    """
+    for reference in references:
+        if by not in reference.columns:
+            continue
+        position = list(reference.columns).index(by)
+        for value in candidate_values(namespace, before):
+            for frame in _frames_from(value):
+                pairing = matching_columns(frame, reference)
+                if pairing is None:
+                    continue
+                ranked = [normalize(v) for v in frame.iloc[:, pairing[position]]]
+                if all(
+                    isinstance(a, float) and isinstance(b, float) and a >= b
+                    for a, b in zip(ranked, ranked[1:])
+                ):
+                    return True
     return False
 
 

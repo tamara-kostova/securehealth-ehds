@@ -179,10 +179,137 @@ def test_rows_from_before_the_correctness_check_still_load(tmp_path):
     assert "correct" in FIELDS
 
 
-def test_every_question_has_a_reference():
+def test_the_question_bank_is_families_of_library_reworded_and_transfer():
+    from evaluation.reference_pandas import FAMILIES
+
     questions = json.loads(Path("evaluation/questions.json").read_text())
-    assert len(questions) == 30
+    assert len({q["id"] for q in questions}) == len(questions) == 72
+    by_family = {}
     for item in questions:
         sqls = item["reference_sql"]
         sqls = [sqls] if isinstance(sqls, str) else sqls
         assert sqls and all(sql.lstrip().upper().startswith("SELECT") for sql in sqls)
+        by_family.setdefault(item["family"], []).append((item["role"], item["variant"]))
+    assert len(by_family) == 24
+    for family, members in by_family.items():
+        assert sorted(members) == [
+            ("heldout", "reworded"),
+            ("heldout", "transfer"),
+            ("library", "seed"),
+        ], family
+    # Every family has its second, independent reference in pandas.
+    assert set(by_family) == set(FAMILIES)
+
+
+def test_arms_run_the_questions_of_their_role():
+    from evaluation.skill_eval import arm_questions
+
+    questions = [
+        {"id": "a", "role": "library"},
+        {"id": "b", "role": "heldout"},
+        {"id": "c"},  # no role: runs everywhere
+    ]
+    ids = lambda arm: [q["id"] for q in arm_questions(arm, questions)]  # noqa: E731
+    assert ids("no_skills") == ["a", "b", "c"]
+    assert ids("build") == ["a", "c"]
+    assert ids("skills") == ids("refine") == ids("refine_feedback") == ["b", "c"]
+
+
+def test_a_wrong_answer_is_reported_once_in_the_feedback_arm_only():
+    questions = [{"id": "q1", "question": "a", "role": "heldout"}]
+
+    def ask(question, use_skills):
+        return {"ok": True, "attempts": 1, "answer": 1, "skill_id": 4, "skill_source": "cached"}
+
+    reported = []
+
+    def report_wrong(item, result):
+        reported.append(result["answer"])
+        return {"ok": True, "attempts": 1, "answer": 2, "skill_id": 9, "skill_source": "refined"}
+
+    def judge_fn(item, result, stdout):
+        return "variable" if result["answer"] == 2 else ""
+
+    (plain,) = run_arm("refine", questions, ask, judge=judge_fn, report_wrong=report_wrong)
+    assert plain["correct"] is False and plain["feedback"] is False and reported == []
+
+    (row,) = run_arm("refine_feedback", questions, ask, judge=judge_fn, report_wrong=report_wrong)
+    assert reported == [1]
+    assert row["correct"] is True and row["feedback"] is True
+    assert row["attempts"] == 2
+    assert (row["skill_id"], row["skill_source"]) == (9, "refined")
+
+
+def test_ranking_order_is_reported_next_to_correctness():
+    from evaluation.correctness import ranked_in_order
+
+    reference = pd.DataFrame({"concept": [1, 2, 3], "n": [50, 40, 30]})
+    sorted_answer = pd.Series([50, 40, 30], index=pd.Index([1, 2, 3], name="concept"))
+    shuffled = pd.Series([40, 50, 30], index=pd.Index([2, 1, 3], name="concept"))
+    assert judge([reference], {"top": shuffled}, set(), "") == "variable"  # still correct
+    assert ranked_in_order([reference], {"top": sorted_answer}, set(), "n")
+    assert not ranked_in_order([reference], {"top": shuffled}, set(), "n")
+
+    rows = run_arm(
+        "skills",
+        [{"id": "q", "question": "a", "role": "heldout"}],
+        lambda question, use_skills: {"ok": True, "attempts": 1},
+        judge=lambda item, result, stdout: ("variable", False),
+    )
+    ranking = summarise(rows)["arms"]["skills"]["ranking_questions"]
+    assert ranking == {"n": 1, "correct": 1, "correct_and_in_rank_order": 0}
+
+
+def test_summary_compares_arms_on_shared_questions_and_counts_skill_use():
+    def row(arm, qid, correct, skill_id="", source="", variant="reworded"):
+        return {
+            "arm": arm,
+            "question_id": qid,
+            "variant": variant,
+            "ok": True,
+            "correct": correct,
+            "attempts": 1,
+            "skill_source": source,
+            "skill_id": skill_id,
+        }
+
+    rows = [
+        row("no_skills", "lib", True, variant="seed"),
+        row("no_skills", "h1", False),
+        row("no_skills", "h2", False, variant="transfer"),
+        row("skills", "h1", True, 3, "cached"),
+        row("skills", "h2", False, 3, "cached", variant="transfer"),
+        row("refine", "h1", True, 3, "cached"),
+        row("refine", "h2", True, 5, "refined", variant="transfer"),
+    ]
+    summary = summarise(rows)
+
+    versus = summary["comparisons"]["skills_vs_no_skills"]
+    assert versus["n_paired"] == 2  # the library question is not part of it
+    assert versus["correct_only_skills"] == 1 and versus["correct_only_no_skills"] == 0
+    assert summary["comparisons"]["refine_vs_skills"]["correct_only_refine"] == 1
+    assert summary["arms"]["refine"]["skills_refined"] == 1
+    assert summary["arms"]["skills"]["by_variant"]["transfer"]["correct"] == 0
+    assert summary["skill_use"]["skills"] == [
+        {"skill_id": "3", "uses": 2, "solved": 2, "sources": ["cached"], "correct": 1}
+    ]
+
+
+def test_the_generated_code_is_recorded_for_a_hand_check(tmp_path):
+    def ask(question, use_skills):
+        print("7")
+        namespace = {"engine": object(), "df": PER_YEAR, "total": 7}
+        return {
+            "ok": True,
+            "attempts": 1,
+            "code": "total = 7",
+            "namespace": namespace,
+            "before": {"engine"},
+        }
+
+    run_arm("skills", [{"id": "q", "question": "a"}], ask, rows_path=tmp_path / "rows.csv")
+    (line,) = (tmp_path / "skill_eval_code.jsonl").read_text().splitlines()
+    entry = json.loads(line)
+    assert entry["code"] == "total = 7"
+    assert set(entry["answer"]) == {"df", "total"}
+    assert entry["printed"] == "7\n"

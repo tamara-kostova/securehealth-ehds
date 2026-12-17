@@ -49,6 +49,6 @@ def _get_dataset(db: Session) -> DatasetSummary:
         population_size=stats["population_size"],
         time_range_from=stats["time_from"] or "unknown",
         time_range_until=stats["time_until"] or "unknown",
-        domains=["Condition", "Drug", "Measurement", "Visit"],
+        domains=["Condition", "Drug", "Measurement", "Visit", "Person"],
         omop_cdm_version="5.4",
     )

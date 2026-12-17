@@ -263,3 +263,95 @@ def test_teardown_drops_the_cdm_and_results_schemas_too():
     sql = _get_executed_sql(db)
     assert f"DROP SCHEMA IF EXISTS {CDM} CASCADE" in sql
     assert f"DROP SCHEMA IF EXISTS {RESULTS} CASCADE" in sql
+
+
+# Visits and demographics
+
+SIMPLE = schema_name("aaaabbbb-cccc-dddd-eeee-ffffgggghhhh")
+
+
+def _simple_view(db, name: str) -> str:
+    matches = [s for s in _statements(db) if f"VIEW {SIMPLE}.{name} AS" in s]
+    assert len(matches) == 1, f"expected one view {name}, found {len(matches)}"
+    return matches[0]
+
+
+def _unrestricted(domains, fmt="pseudonymized"):
+    """A permit with no concept restriction, as the evaluation permit has."""
+    permit = make_permit(fmt=fmt, domains=domains)
+    permit.data_scope["concept_ids"] = []
+    db = make_db()
+    with patch("apps.spe_provisioner.projection._random_password", return_value="testpw"):
+        create_projection(permit, db, "testsalt")
+    return db
+
+
+def test_visit_domain_gets_a_visits_view_without_source_values():
+    visits = _simple_view(_unrestricted(["Visit"]), "visits")
+    assert "AS pseudo_id" in visits
+    assert "visit_concept_id" in visits
+    assert "visit_start_date" in visits and "visit_end_date" in visits
+    assert "FROM cdm.visit_occurrence" in visits
+    assert "BETWEEN '2020-01-01' AND '2024-12-31'" in visits
+    # The encounter class is a source value; the visit type comes from the concept.
+    assert "source_value" not in visits
+    assert "provider_id" not in visits and "care_site_id" not in visits
+
+
+def test_visits_are_not_added_to_the_cdm_schema():
+    sql = _get_executed_sql(_unrestricted(["Condition", "Visit"]))
+    assert f"VIEW {CDM}.condition_occurrence AS" in sql
+    assert f"VIEW {CDM}.visit_occurrence AS" not in sql
+
+
+def test_person_domain_exposes_sex_and_year_of_birth_only():
+    persons = _simple_view(_unrestricted(["Condition", "Person"]), "persons")
+    selected = persons.split("FROM cdm.person")[0]
+    assert "AS pseudo_id" in selected
+    assert "gender_concept_id" in selected and "year_of_birth" in selected
+    for hidden in ("month_of_birth", "day_of_birth", "birth_datetime", "location_id", "race"):
+        assert hidden not in selected
+    assert "source_value" not in selected
+    # Only the permit's patients: here, the ones with a condition record.
+    assert "SELECT DISTINCT person_id FROM cdm.condition_occurrence" in persons
+
+
+def test_persons_view_only_when_person_is_permitted():
+    sql = _get_executed_sql(_unrestricted(["Condition"]))
+    assert f"VIEW {SIMPLE}.persons AS" not in sql
+
+
+def test_person_adds_no_patients_to_a_cohort_permit():
+    # With a concept restriction the cohort comes from the event domains alone.
+    db = make_db()
+    create_projection(make_permit(domains=["Condition", "Person"]), db, salt="s")
+    persons = _simple_view(db, "persons")
+    assert "SELECT person_id FROM cdm.person)" not in persons
+    assert "ancestor_concept_id IN (201826, 316866)" in persons
+
+
+def test_person_alone_without_a_cohort_covers_every_person():
+    persons = _simple_view(_unrestricted(["Person"], fmt="anonymized"), "persons")
+    assert "WHERE person_id IN (SELECT person_id FROM cdm.person)" in persons
+    assert "NULL::text AS pseudo_id" in persons
+
+
+def test_permit_domains_match_what_the_projection_builds():
+    from apps.spe_provisioner.projection import DOMAIN_TABLE, PERSON_DOMAIN
+    from shared.models import PERMIT_DOMAINS
+
+    assert set(PERMIT_DOMAINS) == set(DOMAIN_TABLE) | {PERSON_DOMAIN}
+
+
+def test_an_unknown_domain_is_refused_when_a_permit_is_created():
+    import pytest
+    from pydantic import ValidationError
+
+    from apps.permit_service.routers.permits import DataScopeIn
+
+    scope = {"concept_ids": [], "time_window_from": "2020-01-01", "time_window_until": "2021-01-01"}
+    assert DataScopeIn(domains=["Visit", "Person"], **scope).domains == ["Visit", "Person"]
+    with pytest.raises(ValidationError):
+        DataScopeIn(domains=["Condition", "Genomics"], **scope)
+    with pytest.raises(ValidationError):
+        DataScopeIn(domains=[], **scope)

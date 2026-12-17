@@ -1,0 +1,87 @@
+"""
+Empty, save and restore the gateway's skill store (`llm_skills`) for the evaluation.
+
+The evaluation compares arms that must start from the same skill library, so the library
+built by the `build` arm is saved to a snapshot table and restored before each later arm.
+The skills that were in the store before the first run are copied once to
+`llm_skills_backup_before_evaluation` and are never overwritten.
+
+These functions connect to the gateway's database with its own credentials. They are
+not available to a permit's user.
+"""
+
+import json
+import re
+from pathlib import Path
+
+from sqlalchemy import create_engine, text
+
+BACKUP = "llm_skills_backup_before_evaluation"
+
+
+def _snapshot_table(name: str) -> str:
+    if not re.fullmatch(r"[a-z_]+", name):
+        raise ValueError("a snapshot name may only contain lower-case letters and underscores")
+    return f"llm_skills_snapshot_{name}"
+
+
+def _exists(conn, table: str) -> bool:
+    return conn.execute(text("SELECT to_regclass(:t)"), {"t": table}).scalar() is not None
+
+
+def backup_once(url: str) -> bool:
+    """Copy the current store to the backup table, unless a backup already exists."""
+    with create_engine(url).begin() as conn:
+        if _exists(conn, BACKUP):
+            return False
+        conn.execute(text(f"CREATE TABLE {BACKUP} AS TABLE llm_skills"))
+    return True
+
+
+def clear(url: str) -> None:
+    with create_engine(url).begin() as conn:
+        conn.execute(text("TRUNCATE llm_skills RESTART IDENTITY"))
+
+
+def snapshot(url: str, name: str) -> int:
+    """Save the store under a name, replacing an earlier snapshot of that name."""
+    table = _snapshot_table(name)
+    with create_engine(url).begin() as conn:
+        conn.execute(text(f"DROP TABLE IF EXISTS {table}"))
+        conn.execute(text(f"CREATE TABLE {table} AS TABLE llm_skills"))
+        return conn.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar()
+
+
+def restore(url: str, name: str) -> int:
+    """Replace the store with a saved snapshot. Returns the number of skills restored."""
+    table = _snapshot_table(name)
+    with create_engine(url).begin() as conn:
+        if not _exists(conn, table):
+            raise SystemExit(f"No saved skill library '{name}'. Run the build arm first.")
+        conn.execute(text("TRUNCATE llm_skills"))
+        conn.execute(text(f"INSERT INTO llm_skills SELECT * FROM {table}"))
+        # New skills must not reuse the ids of restored ones.
+        conn.execute(
+            text(
+                "SELECT setval(pg_get_serial_sequence('llm_skills', 'id'), "
+                "COALESCE((SELECT MAX(id) FROM llm_skills), 0) + 1, false)"
+            )
+        )
+        return conn.execute(text("SELECT COUNT(*) FROM llm_skills")).scalar()
+
+
+def export(url: str | None, path: Path) -> None:
+    """Write the store (without embeddings) to a JSON file, as a record of a run."""
+    if not url:
+        return
+    with create_engine(url).connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT id, name, status, description, code, example_call, use_count, "
+                "success_count, failure_count, parent_id, superseded_by, source_provider "
+                "FROM llm_skills ORDER BY id"
+            )
+        ).mappings()
+        skills = [dict(row) for row in rows]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(skills, indent=1))
