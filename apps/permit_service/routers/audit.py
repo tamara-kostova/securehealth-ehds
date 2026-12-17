@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
-from shared.audit import AuditEvent
+from shared.audit import AuditEvent, verify_chain
 from shared.db import SessionLocal
 
 router = APIRouter(prefix="/audit", tags=["audit"])
@@ -46,7 +46,16 @@ def list_events(
                 "actor": e.actor,
                 "resource_id": e.resource_id,
                 "details": e.details,
+                "hash": e.hash,
             }
             for e in events
         ],
     }
+
+
+@router.get("/verify")
+def verify(db: Session = Depends(get_db)):
+    """Recompute the audit log's hash chain. `ok` is false from the first row that was
+    changed, removed or inserted after it was written. `head_hash` is the value to keep
+    outside the database: without it, rows removed from the end go unnoticed."""
+    return verify_chain(db)

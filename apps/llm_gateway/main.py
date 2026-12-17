@@ -15,6 +15,7 @@ from shared.audit import log_event
 
 from .config import settings
 from .embeddings import embed
+from .error_scrub import known_words, scrub_error
 from .providers import LLMResponse, get_provider, get_skill_synth_provider
 from .skill_safety import check_skill_code, is_safe_example_call
 from .skills import (
@@ -642,6 +643,22 @@ def chat_spe(req: SPEChatRequest):
             400, "Message contains what appears to be a patient identifier. Refused."
         )
 
+    if req.execution_error:
+        # The error was produced inside the SPE and can quote data. Keep only what was
+        # already outside it: the question, the model's own code, the view and column
+        # names, and stored skill code.
+        req.execution_error = scrub_error(
+            req.execution_error,
+            known_words(
+                req.question,
+                req.previous_code,
+                *req.available_views,
+                *req.view_schemas,
+                *(col for cols in req.view_schemas.values() for col in cols),
+                *(f"{s.code}\n{s.example_call or ''}" for s in list_skills()),
+            ),
+        )
+
     views_list = ", ".join(req.available_views) if req.available_views else "none"
     schema_lines = "\n".join(
         f"  {view}: {', '.join(cols)}" for view, cols in req.view_schemas.items()
@@ -790,7 +807,12 @@ def skill_feedback(skill_id: int, body: SkillFeedback):
             "called": body.called,
             "validation": body.validation,
             "status": skill.status,
-            "error": (body.error or "")[:200],
+            # Masked like any SPE error; the skill's own code is not data, so the
+            # column and argument names it uses stay readable in the log.
+            "error": (
+                scrub_error(body.error, known_words(skill.code, skill.example_call, skill.name))
+                or ""
+            )[:200],
         },
     )
     return _skill_out(skill)
