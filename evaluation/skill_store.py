@@ -70,6 +70,30 @@ def restore(url: str, name: str) -> int:
         return conn.execute(text("SELECT COUNT(*) FROM llm_skills")).scalar()
 
 
+def read_snapshot(url: str, name: str) -> list[dict]:
+    table = _snapshot_table(name)
+    with create_engine(url).connect() as conn:
+        if not _exists(conn, table):
+            raise SystemExit(f"No saved skill library '{name}'.")
+        rows = conn.execute(text(f"SELECT * FROM {table} ORDER BY id")).mappings()
+        return [dict(row) for row in rows]
+
+
+def copy_snapshot(url: str, source: str, target: str, statuses: dict[int, str]) -> None:
+    """Copy a snapshot under another name, with new statuses for some of its skills."""
+    old, new = _snapshot_table(source), _snapshot_table(target)
+    if old == new:
+        raise ValueError("the copy needs another name; the original snapshot is kept")
+    with create_engine(url).begin() as conn:
+        conn.execute(text(f"DROP TABLE IF EXISTS {new}"))
+        conn.execute(text(f"CREATE TABLE {new} AS TABLE {old}"))
+        for skill_id, status in statuses.items():
+            conn.execute(
+                text(f"UPDATE {new} SET status = :status WHERE id = :id"),
+                {"status": status, "id": skill_id},
+            )
+
+
 def export(url: str | None, path: Path) -> None:
     """Write the store (without embeddings) to a JSON file, as a record of a run."""
     if not url:

@@ -4,8 +4,8 @@ Is the copilot's answer correct? Compare what the generated code produced with a
 Each evaluation question carries `reference_sql`: one query, or a list of acceptable
 queries, run as the permit's own database user on the same views the copilot sees.
 
-The generated code may leave its answer in a variable (a DataFrame, a Series or a single
-value) or only print it. An answer matches a reference when:
+The generated code may leave its answer in a variable (a DataFrame, a Series, a
+dictionary or a single value) or only print it. An answer matches a reference when:
 
 - it has the same number of rows,
 - every reference column has a column in the answer with the same values (names, column
@@ -171,6 +171,16 @@ def _frames_from(value) -> list[pd.DataFrame]:
         return frames
     if isinstance(value, pd.Series):
         return [value.reset_index(), value.to_frame()]
+    if isinstance(value, dict):
+        # One record ({"median": 11, "patients": 1115}) or a mapping ({1990: 12, ...}).
+        if not value or any(isinstance(v, (dict, list, tuple, set)) for v in value.values()):
+            return []
+        if any(isinstance(v, (pd.DataFrame, pd.Series)) for v in value.values()):
+            return [frame for v in value.values() for frame in _frames_from(v)]
+        return [
+            pd.DataFrame([list(value.values())]),
+            pd.DataFrame({"key": list(value.keys()), "value": list(value.values())}),
+        ]
     if isinstance(value, (list, tuple)) and all(not hasattr(v, "__len__") for v in value):
         return [pd.DataFrame({"value": list(value)})]
     if normalize(value) is not None and not callable(value) and not hasattr(value, "__dict__"):
@@ -224,7 +234,7 @@ def printed_matches(stdout: str, reference: pd.DataFrame) -> bool:
 def judge(references: list[pd.DataFrame], namespace: dict, before: set, stdout: str) -> str:
     """Where a correct answer was found: 'variable', 'output', or '' when there is none."""
     values = candidate_values(namespace, before)
-    scalars = [v for v in values if not isinstance(v, (pd.DataFrame, pd.Series, list, tuple))]
+    scalars = [v for v in values if not isinstance(v, (pd.DataFrame, pd.Series, list, tuple, dict))]
     for reference in references:
         for value in values:
             if any(frame_matches(frame, reference) for frame in _frames_from(value)):

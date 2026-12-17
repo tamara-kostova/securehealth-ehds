@@ -124,7 +124,7 @@ How a skill is handled:
 
 1. **Static check.** A new skill must be one function that only reads data and aggregates it. Imports outside a short allowlist, file or network access, `eval`/`exec`, export methods such as `to_csv`, write statements in SQL, and `SELECT` without aggregation or `LIMIT` are refused (`apps/llm_gateway/skill_safety.py`). A refused skill is logged and never stored.
 2. **Candidate.** A skill that passes is stored as `candidate` and used for the request that triggered it. An existing skill is never overwritten.
-3. **Validation in the SPE.** `run_assistant()` in the notebook runs the generated code against the permit's views and reports the outcome. The first successful run makes the skill `validated`; a failed run makes it `rejected`.
+3. **Validation in the SPE.** `run_assistant()` in the notebook runs the new skill's own example call against the permit's views. If that works the skill becomes `validated`; if not, `rejected`. Later failures are counted against a skill only when the code actually called it, because the small model sometimes ignores the skill and writes its own code. When that happens it is asked once more, only for code that calls the skill.
 4. **Review (optional).** A reviewer can approve or reject a skill. With `SKILL_REQUIRE_APPROVAL=true`, only approved skills are reused.
 5. **Reuse.** A validated or approved skill that matches a new question is given to the small model up front. Matching uses embeddings when `EMBEDDING_PROVIDER` is set, and keyword overlap otherwise.
 6. **Refinement.** When code that used a stored skill fails, the synthesis model revises that skill for the new question. The revision must keep the function name, must pass the static check again, and must still run the example call of the skill it revises. It is stored as a new candidate; once it has run successfully it takes the old skill's place, and the old one is kept with status `superseded` (never deleted or overwritten). A reviewer-approved skill is only replaced when a reviewer approves the revision. `SKILL_REFINE=false` switches this off.
@@ -153,7 +153,7 @@ The evaluation asks whether skills help on questions the copilot has not seen.
 
 **References.** Every question has `reference_sql`, run as the permit's own user on the same views the copilot sees. `evaluation/reference_pandas.py` computes every answer a second time in pandas, and `python -m evaluation.check_references` requires the two to agree. Run it after changing a question, the data or the permit.
 
-**Correctness.** A question is *solved* when the generated code runs without an error and returns no person identifier. It is *correct* when the answer also matches the reference (`evaluation/correctness.py`). The answer may be a variable the code defined (a DataFrame, a Series or a single value) or, for answers of up to three values, the code's printed output. Column names, column order and row order do not matter; integer values must match exactly and averages may be rounded. Ties at a top-N cut-off are accepted either way. For top-N questions the summary also reports whether a correct answer was sorted from highest to lowest.
+**Correctness.** A question is *solved* when the generated code runs without an error and returns no person identifier. It is *correct* when the answer also matches the reference (`evaluation/correctness.py`). The answer may be a variable the code defined (a DataFrame, a Series, a dictionary or a single value) or, for answers of up to three values, the code's printed output. Column names, column order and row order do not matter; integer values must match exactly and averages may be rounded. Ties at a top-N cut-off are accepted either way. For top-N questions the summary also reports whether a correct answer was sorted from highest to lowest.
 
 **Arms.**
 
@@ -161,7 +161,8 @@ The evaluation asks whether skills help on questions the copilot has not seen.
 |---|---|---|
 | `no_skills` | all 72 | Skills off: the baseline |
 | `build` | 24 library | Skills on from an empty store; failures make the synthesis model write skills. The library is saved afterwards |
-| `skills` | 48 held-out | Starts from the saved library; a stored skill is used as it is |
+| `reuse` | 48 held-out | Starts from the saved library and uses only stored skills; no new skill is written. Shows what the library is worth on new questions |
+| `skills` | 48 held-out | As `reuse`, and a failure without a matching skill makes the synthesis model write one for that question |
 | `refine` | 48 held-out | Starts from the same library; a stored skill is revised when code that used it fails |
 | `refine_feedback` | 48 held-out | As `refine`, and an answer that runs but is wrong is reported to the copilot once. The evaluation knows this from the reference; in a real SPE the researcher would have to say so |
 
@@ -173,7 +174,9 @@ SKILL_STORE_URL=<the gateway's DATABASE_URL> LLM_GATEWAY_URL=http://localhost:80
   python -m evaluation.skill_eval --out evaluation/results
 ```
 
-The run empties the gateway's skill store (after copying it once to `llm_skills_backup_before_evaluation`) and resets it between arms, which is why it needs the gateway's database. It writes one row per question and arm, a summary with solved and correct rates, Wilson intervals, results by variant, paired McNemar tests between arms and how often each skill was used and right, and the skill store after each arm (`skills_after_<arm>.json`). An interrupted run resumes.
+The run empties the gateway's skill store (after copying it once to `llm_skills_backup_before_evaluation`) and resets it between arms, which is why it needs the gateway's database. It writes one row per question and arm, a summary with solved and correct rates, Wilson intervals, results by variant, paired McNemar tests between arms and how often each skill was used and right, and the skill store after each arm (`skills_after_<arm>.json`). An interrupted run resumes. The generated code and a preview of each answer are in `skill_eval_code.jsonl`, for checking verdicts by hand. A database statement of the generated code is ended after 60 seconds (`--statement-timeout`), and the process may use 3 GB of memory (`--memory-limit`).
+
+`python -m evaluation.revalidate_skills` applies the validation rule to a library that is already saved, without calling a model, and saves the result under another name for `--library`.
 
 ## OHDSI Tools Under a Permit
 

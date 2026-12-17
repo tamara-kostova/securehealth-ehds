@@ -151,3 +151,21 @@ def check_skill_code(code: str) -> list[str]:
 
     # Keep the order, drop repeats.
     return list(dict.fromkeys(problems))
+
+
+def is_safe_example_call(example: str, name: str) -> bool:
+    """True for one short statement that does nothing but call the skill `name`.
+
+    The notebook helper runs the example call by itself to validate a new skill, so it
+    may not call anything else.
+    """
+    if "\n" in example or len(example) > 300:
+        return False
+    try:
+        tree = ast.parse(example)
+    except SyntaxError:
+        return False
+    if len(tree.body) != 1 or not isinstance(tree.body[0], (ast.Assign, ast.Expr)):
+        return False
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    return len(calls) == 1 and isinstance(calls[0].func, ast.Name) and calls[0].func.id == name

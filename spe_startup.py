@@ -4,6 +4,7 @@ Runs automatically on every kernel start — no cell execution needed.
 Provides: engine, pd, available_views, ask_assistant(), run_assistant()
 """
 
+import ast
 import os
 import re
 
@@ -58,6 +59,8 @@ def _post_chat(
     previous_code=None,
     execution_error=None,
     refine_skills: bool = True,
+    synthesize_skills: bool = True,
+    must_call_skill_id: int | None = None,
 ):
     """One call to the gateway. Returns (reply_text, response_json)."""
     try:
@@ -73,6 +76,8 @@ def _post_chat(
                 "previous_code": previous_code,
                 "execution_error": execution_error,
                 "refine_skills": refine_skills,
+                "synthesize_skills": synthesize_skills,
+                "must_call_skill_id": must_call_skill_id,
             },
             timeout=180,
         )
@@ -135,13 +140,51 @@ def execute_code(code: str, namespace: dict) -> str | None:
     return None
 
 
-def _send_skill_feedback(skill_id, ok: bool, error: str | None) -> None:
+def calls_skill(code: str, skill_code: str) -> bool:
+    """Whether `code` calls the function that `skill_code` defines, and not its own copy."""
+    try:
+        names = [n.name for n in ast.parse(skill_code).body if isinstance(n, ast.FunctionDef)]
+        nodes = list(ast.walk(ast.parse(code)))
+    except SyntaxError:
+        return False
+    redefined = {n.name for n in nodes if isinstance(n, ast.FunctionDef)}
+    called = {n.func.id for n in nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    return any(name in called and name not in redefined for name in names)
+
+
+def _validate_skill(data: dict, namespace: dict) -> str | None:
+    """Run a new skill's own example call. Returns what is wrong with the skill, or None.
+
+    Everything runs on a copy of the namespace, so the results are not left behind.
+    """
+    if data.get("skill_regression_call"):
+        # A revised skill must still do what the skill it replaces did.
+        broken = execute_code(data["skill_regression_call"], dict(namespace))
+        if broken:
+            return f"The revised helper no longer runs its original example call: {broken}"
+    if data.get("skill_example_call"):
+        broken = execute_code(data["skill_example_call"], dict(namespace))
+        if broken:
+            return f"The helper does not run its own example call: {broken}"
+    return None
+
+
+def _send_skill_feedback(
+    skill_id, ok: bool, error: str | None, called: bool = True, validation: bool = False
+) -> None:
     if skill_id is None:
         return
     try:
         requests.post(
             f"{LLM_GATEWAY_URL}/skills/{skill_id}/feedback",
-            json={"ok": ok, "error": error, "permit_id": PERMIT_ID, "user_id": PERMIT_ID},
+            json={
+                "ok": ok,
+                "error": error,
+                "called": called,
+                "validation": validation,
+                "permit_id": PERMIT_ID,
+                "user_id": PERMIT_ID,
+            },
             timeout=15,
         )
     except requests.exceptions.RequestException:
@@ -154,6 +197,7 @@ def run_assistant(
     max_retries: int = 1,
     namespace: dict | None = None,
     refine_skills: bool = True,
+    synthesize_skills: bool = True,
     previous_code: str | None = None,
     problem: str | None = None,
 ) -> dict:
@@ -161,14 +205,19 @@ def run_assistant(
 
     When the code fails, the error is sent back to the gateway, which can then have a
     more capable model write a helper skill, or revise the stored skill the code used
-    (unless `refine_skills` is false). Each run of code that used a skill is reported to
-    the gateway, so a skill is only kept once it has actually worked here.
+    (unless `refine_skills` is false). With `synthesize_skills` false only skills that are
+    already stored are used.
+
+    A new skill is validated by running its own example call, so it is kept or rejected
+    for what it does and not for what the small model makes of it. When the reply ignores
+    the skill it was given, the copilot is asked once more to call it; if it still does
+    not, its own code is run. A failure counts against a skill only if the code called it.
 
     To report that an earlier answer ran but was wrong, pass its code as `previous_code`
     and what was wrong as `problem`; the first request then goes out as a retry.
 
-    Returns a dict with: ok, attempts, reply, code, error, skill_id, skill_source.
-    The variables the code defines are left in the notebook namespace.
+    Returns a dict with: ok, attempts, reply, code, error, skill_id, skill_source,
+    skill_called, asked_again, skill_service_error. The variables the code defines are left in the notebook namespace.
     """
     global last_assistant_response
     if namespace is None:
@@ -180,9 +229,13 @@ def run_assistant(
     error = problem
     reply, code, data = "", "", {}
     attempts = 0
+    skill_called, asked_again = None, False
+    service_error = None
     for _ in range(max_retries + 1):
         attempts += 1
-        reply, data = _post_chat(question, use_skills, previous_code, error, refine_skills)
+        reply, data = _post_chat(
+            question, use_skills, previous_code, error, refine_skills, synthesize_skills
+        )
         last_assistant_response = data
         if not data:
             return {
@@ -193,22 +246,37 @@ def run_assistant(
                 "error": reply,
                 "skill_id": None,
                 "skill_source": None,
+                "skill_called": None,
+                "asked_again": asked_again,
             }
+        service_error = data.get("skill_service_error") or service_error
         code = extract_code(reply)
-        error = None
-        if data.get("skill_code"):
+        skill_id, skill_code = data.get("skill_id"), data.get("skill_code")
+        skill_problem = None
+        if skill_code:
             # Define the helper the reply is told to call. It passed the gateway's
             # static check before it was stored.
-            error = execute_code(data["skill_code"], namespace)
-        if error is None and data.get("skill_regression_call"):
-            # A revised skill must still do what the skill it replaces did. Run the old
-            # example call on a copy of the namespace, so its result is not kept.
-            broken = execute_code(data["skill_regression_call"], dict(namespace))
-            if broken:
-                error = f"The revised helper no longer runs its original example call: {broken}"
-        if error is None:
+            skill_problem = execute_code(skill_code, namespace)
+            is_new = data.get("skill_source") in ("synthesized", "refined")
+            if skill_problem is None and is_new:
+                skill_problem = _validate_skill(data, namespace)
+                if skill_problem is None and data.get("skill_example_call"):
+                    _send_skill_feedback(skill_id, True, None, validation=True)
+            if skill_problem:
+                _send_skill_feedback(skill_id, False, skill_problem, validation=True)
+            elif not calls_skill(code, skill_code):
+                asked_again = True
+                second, _ = _post_chat(question, use_skills, must_call_skill_id=skill_id)
+                if calls_skill(extract_code(second), skill_code):
+                    reply, code = second, extract_code(second)
+
+        skill_called = calls_skill(code, skill_code) if skill_code else None
+        if skill_problem and skill_called:
+            error = skill_problem
+        else:
             error = execute_code(code, namespace)
-        _send_skill_feedback(data.get("skill_id"), error is None, error)
+        if not skill_problem:
+            _send_skill_feedback(skill_id, error is None, error, called=skill_called is not False)
         if error is None:
             break
         previous_code = code
@@ -227,4 +295,7 @@ def run_assistant(
         "error": error,
         "skill_id": data.get("skill_id"),
         "skill_source": data.get("skill_source"),
+        "skill_called": skill_called,
+        "asked_again": asked_again,
+        "skill_service_error": service_error,
     }
