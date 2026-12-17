@@ -807,7 +807,12 @@ def skill_feedback(skill_id: int, body: SkillFeedback):
             "called": body.called,
             "validation": body.validation,
             "status": skill.status,
-            "error": (scrub_error(body.error) or "")[:200],
+            # Masked like any SPE error; the skill's own code is not data, so the
+            # column and argument names it uses stay readable in the log.
+            "error": (
+                scrub_error(body.error, known_words(skill.code, skill.example_call, skill.name))
+                or ""
+            )[:200],
         },
     )
     return _skill_out(skill)

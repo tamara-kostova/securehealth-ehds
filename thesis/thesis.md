@@ -2,6 +2,8 @@
 
 Tamara Kostova · [Course name] · [University] · June 2026
 
+> This report describes the code as of 5 June 2026 (tag `report-2026-06`). The project has changed since; see `README.md` and `docs/architecture.md` for the current design.
+
 ---
 
 ## 1. Introduction

@@ -84,6 +84,35 @@ def test_long_errors_are_cut():
     assert len(scrub_error("ValueError: " + "x " * 1000, KNOWN)) <= 500
 
 
+def test_skill_feedback_keeps_the_skills_own_names_in_the_audit_log():
+    from apps.llm_gateway import main
+    from apps.llm_gateway.skills import Skill
+
+    skill = Skill(
+        name="skill_earliest_year",
+        description="d",
+        trigger_keywords=[],
+        code="def skill_earliest_year(engine, pd, view):\n    return df['earliest_year']",
+        example_call="result = skill_earliest_year(engine, pd, 'conditions')",
+        skill_id=7,
+        status="rejected",
+    )
+
+    def feedback(error):
+        with (
+            patch.object(main, "record_outcome", return_value=skill),
+            patch.object(main, "log_event") as log,
+        ):
+            resp = TestClient(main.app).post(
+                "/skills/7/feedback", json={"ok": False, "error": error}
+            )
+        assert resp.status_code == 200
+        return log.call_args.kwargs["details"]["error"]
+
+    assert feedback("KeyError: 'earliest_year'") == "KeyError: 'earliest_year'"
+    assert "sinusitis" not in feedback("ValueError: could not convert: 'Viral sinusitis'")
+
+
 def test_chat_spe_scrubs_the_error_before_any_model_sees_it():
     from apps.llm_gateway import main
 
