@@ -425,6 +425,27 @@ def test_execute_code_reports_errors_and_row_level_results(spe):
     assert "person identifier" in spe.execute_code(ROW_LEVEL_CODE, _namespace(spe))
 
 
+def test_a_reused_name_is_checked_again(spe):
+    """A retry that stores patient rows under a name a failed attempt left behind."""
+    namespace = _namespace(spe)
+    assert "person identifier" in spe.execute_code(ROW_LEVEL_CODE, namespace)
+    assert "person identifier" in spe.execute_code(ROW_LEVEL_CODE, namespace)
+    # An aggregate under the same name passes, and an untouched old table is not blamed.
+    namespace["kept"] = namespace["df"]
+    assert spe.execute_code(AGGREGATE_CODE, namespace) is None
+
+
+def test_run_assistant_does_not_accept_a_retry_that_reuses_a_name(spe):
+    post, calls = _gateway(
+        {"reply": ROW_LEVEL_CODE, "skill_id": None},
+        {"reply": ROW_LEVEL_CODE, "skill_id": None},
+    )
+    with patch.object(spe.requests, "post", side_effect=post):
+        result = spe.run_assistant("list patients", namespace=_namespace(spe))
+    assert result["ok"] is False and result["attempts"] == 2
+    assert "person identifier" in result["error"]
+
+
 def test_run_assistant_sends_the_error_back_and_retries(spe):
     post, calls = _gateway(
         {"reply": BROKEN_CODE, "skill_id": None},

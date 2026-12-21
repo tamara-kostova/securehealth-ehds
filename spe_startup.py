@@ -109,11 +109,18 @@ def extract_code(reply: str) -> str:
     return "\n\n".join(b.strip() for b in blocks) if blocks else (reply or "").strip()
 
 
-def _row_level_frames(namespace: dict, before: set) -> list[str]:
-    """Names of DataFrames created by the code that still carry a person identifier."""
+def _row_level_frames(namespace: dict, before: dict) -> list[str]:
+    """Names of DataFrames the code created or reassigned that carry a person identifier.
+
+    `before` maps each name to the identity of its value before the code ran, so a name
+    that already existed (for example from a failed first attempt) is checked again when
+    the code assigns a new value to it.
+    """
     flagged = []
     for name, value in namespace.items():
-        if name in before or name.startswith("_") or not isinstance(value, pd.DataFrame):
+        if name.startswith("_") or not isinstance(value, pd.DataFrame):
+            continue
+        if before.get(name) == id(value):
             continue
         if any(col in value.columns for col in _ID_COLUMNS):
             flagged.append(name)
@@ -124,9 +131,10 @@ def execute_code(code: str, namespace: dict) -> str | None:
     """Run code in `namespace`. Returns None on success, otherwise a short error text.
 
     A result that keeps a person identifier column counts as a failure: the copilot is
-    meant to produce aggregates.
+    meant to produce aggregates. This applies to every table the code assigns, including
+    one stored under a name that already existed.
     """
-    before = set(namespace)
+    before = {name: id(value) for name, value in namespace.items()}
     try:
         exec(compile(code, "<assistant>", "exec"), namespace)  # noqa: S102
     except Exception as exc:
