@@ -199,6 +199,86 @@ FAMILIES = {
 
 
 def pandas_answer(item: dict, views: SimpleNamespace):
-    """The pandas answer to one question of questions.json."""
+    """The pandas answer to one question of questions.json or questions_multistep.json."""
+    if item["id"] in MULTISTEP:
+        return MULTISTEP[item["id"]](views)
     library, transfer = FAMILIES[item["family"]]
     return (transfer if item.get("variant") == "transfer" else library)(views)
+
+
+# ── Multi-step questions (questions_multistep.json), one entry per question ──────────
+
+
+def _ids(frame, column=None, value=None) -> set:
+    if column is not None:
+        frame = frame[frame[column] == value]
+    return set(frame.pseudo_id)
+
+
+def _first(frame, date):
+    return frame.groupby("pseudo_id")[date].min()
+
+
+def _men_more_drugs(v):
+    men = v.persons[v.persons.gender_concept_id == 8507].pseudo_id
+    drugs = v.drugs.groupby("pseudo_id").size().reindex(men, fill_value=0)
+    conditions = v.conditions.groupby("pseudo_id").size().reindex(men, fill_value=0)
+    return int((drugs > conditions).sum())
+
+
+def _condition_after_first_inpatient(v):
+    first = _first(_inpatient(v), "visit_start_date")
+    c = v.conditions[v.conditions.condition_concept_id == 4251306]
+    c = c[c.pseudo_id.isin(first.index)]
+    return c[c.condition_start_date > c.pseudo_id.map(first)].pseudo_id.nunique()
+
+
+def _drug_in_year_of_first_condition(v):
+    first = _first(
+        v.conditions[v.conditions.condition_concept_id == 4251306], "condition_start_date"
+    )
+    d = v.drugs[v.drugs.pseudo_id.isin(first.index)]
+    same = d.drug_exposure_start_date.dt.year == d.pseudo_id.map(first).dt.year
+    return d[same].pseudo_id.nunique()
+
+
+def _share(v):
+    users = _ids(v.drugs, "drug_concept_id", 1127433)
+    return len(users & _ids(v.conditions, "condition_concept_id", 40481087)) / len(users)
+
+
+MULTISTEP = {
+    "m01": lambda v: len(
+        set(
+            v.persons[
+                (v.persons.gender_concept_id == 8532) & (v.persons.year_of_birth < 1960)
+            ].pseudo_id
+        )
+        & _ids(_inpatient(v))
+    ),
+    "m02": lambda v: _by_sex(v.persons, _ids(v.conditions, "condition_concept_id", 40481087)),
+    "m03": lambda v: len(
+        _ids(v.conditions, "condition_concept_id", 4251306)
+        & _ids(v.drugs, "drug_concept_id", 44818179)
+    ),
+    "m04": lambda v: len(
+        _ids(v.conditions, "condition_concept_id", 40481087)
+        - _ids(v.visits, "visit_concept_id", EMERGENCY)
+    ),
+    "m05": lambda v: v.persons[v.persons.pseudo_id.isin(_ids(_inpatient(v)))].year_of_birth.mean(),
+    "m06": _condition_after_first_inpatient,
+    "m07": lambda v: int(
+        (
+            v.persons.year_of_birth.between(1980, 1989)
+            & v.persons.pseudo_id.isin(_ids(v.measurements))
+        ).sum()
+    ),
+    "m08": lambda v: _by_sex(
+        v.persons,
+        _ids(v.conditions, "condition_concept_id", 40481087) & _ids(_inpatient(v)),
+    ),
+    "m09": _share,
+    "m10": _drug_in_year_of_first_condition,
+    "m11": lambda v: _by_decade(v.persons, _ids(v.visits, "visit_concept_id", EMERGENCY)),
+    "m12": _men_more_drugs,
+}

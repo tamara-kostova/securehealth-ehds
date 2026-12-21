@@ -24,6 +24,12 @@ question and not only whether it is found again for the same one.
     refine_feedback  as refine, and when an answer runs but is wrong the copilot is told
                      so once. The evaluation knows this from the reference answer; in a
                      real SPE it would have to come from the researcher.
+    supervised       held-out questions, from the saved library, stored skills only: a
+                     stronger model splits each question into steps, the copilot does
+                     each step, and the stronger model combines them (run_supervised in
+                     spe_startup.py). A one-step plan runs as `reuse` would.
+    supervised_skills  the same, and a failing step may have a new skill written, as in
+                     `skills`. Compare it with `skills`, and `supervised` with `reuse`.
 
 A question counts as solved when the generated code runs without an error and its
 result does not carry a person identifier. A database statement that runs longer than
@@ -73,10 +79,30 @@ ARM_SETTINGS = {
         "refine": True,
         "feedback": True,
     },
+    "supervised": {
+        "roles": (HELDOUT,),
+        "use_skills": True,
+        "refine": False,
+        "synthesize": False,
+        "supervise": True,
+    },
+    "supervised_skills": {
+        "roles": (HELDOUT,),
+        "use_skills": True,
+        "refine": False,
+        "supervise": True,
+    },
 }
 ARMS = tuple(ARM_SETTINGS)
 # Arms that start from the library saved after `build`.
-LIBRARY_ARMS = ("reuse", "skills", "refine", "refine_feedback")
+LIBRARY_ARMS = (
+    "reuse",
+    "skills",
+    "refine",
+    "refine_feedback",
+    "supervised",
+    "supervised_skills",
+)
 LIBRARY_SNAPSHOT = "after_build"
 # Paired comparisons reported in the summary, on the questions both arms ran.
 COMPARISONS = (
@@ -87,11 +113,19 @@ COMPARISONS = (
     ("refine", "no_skills"),
     ("refine", "skills"),
     ("refine_feedback", "skills"),
+    ("supervised", "no_skills"),
+    ("supervised", "reuse"),
+    ("supervised_skills", "no_skills"),
+    ("supervised_skills", "skills"),
 )
 WRONG_RESULT = (
     "The code ran without an error, but its result is wrong: it does not answer the "
     "question as asked. Check what is being counted and how the rows are grouped."
 )
+
+
+def settings_of(arm: str) -> dict:
+    return ARM_SETTINGS.get(arm, {})
 
 
 def arm_questions(arm: str, questions: list[dict]) -> list[dict]:
@@ -219,6 +253,26 @@ def summarise(rows: list[dict]) -> dict:
             entry["by_variant"] = {
                 v: _counts([r for r in arm_rows if r.get("variant") == v]) for v in variants
             }
+        if settings_of(arm).get("supervise"):
+            # How often the supervisor's plan was used, and how its steps went.
+            planned = [r for r in arm_rows if not r.get("supervisor_fallback")]
+            reasons: dict[str, int] = {}
+            for r in arm_rows:
+                if r.get("supervisor_fallback"):
+                    reason = r["supervisor_fallback"]
+                    reason = (
+                        "a step failed"
+                        if reason.endswith(" failed") and "step" in reason
+                        else reason
+                    )
+                    reasons[reason] = reasons.get(reason, 0) + 1
+            entry["supervisor"] = {
+                "answered_in_steps": len(planned),
+                "answered_in_steps_and_correct": sum(1 for r in planned if r["correct"]),
+                "steps": sum(int(r.get("steps") or 0) for r in planned),
+                "steps_with_skill": sum(int(r.get("steps_with_skill") or 0) for r in planned),
+                "fell_back": reasons,
+            }
         ranked = [r for r in arm_rows if r.get("in_order") is not None]
         if ranked:
             entry["ranking_questions"] = {
@@ -287,6 +341,9 @@ FIELDS = [
     "skill_id",
     "skill_called",
     "asked_again",
+    "steps",
+    "steps_with_skill",
+    "supervisor_fallback",
     "error",
 ]
 
@@ -311,6 +368,9 @@ def load_rows(path: Path) -> list[dict]:
         row["skill_called"] = _optional_bool(row.get("skill_called"))
         row["asked_again"] = row.get("asked_again") == "True"
         row["match_source"] = row.get("match_source") or ""
+        row["steps"] = int(row.get("steps") or 0)
+        row["steps_with_skill"] = int(row.get("steps_with_skill") or 0)
+        row["supervisor_fallback"] = row.get("supervisor_fallback") or ""
     return rows
 
 
@@ -372,6 +432,7 @@ def _record_code(path: Path, row: dict, result: dict, printed: str, first_code: 
         "answer": answer_preview(result),
         "printed": printed[:600],
         "error": result.get("error"),
+        "supervisor": result.get("supervisor"),
     }
     with open(path, "a") as fh:
         fh.write(json.dumps(entry, default=str) + "\n")
@@ -465,6 +526,9 @@ def run_arm(
             "skill_id": result.get("skill_id") or "",
             "skill_called": result.get("skill_called"),
             "asked_again": bool(result.get("asked_again")),
+            "steps": (result.get("supervisor") or {}).get("steps", 0),
+            "steps_with_skill": (result.get("supervisor") or {}).get("steps_with_skill", 0),
+            "supervisor_fallback": (result.get("supervisor") or {}).get("fallback") or "",
             "error": (result.get("error") or "")[:300],
         }
         rows.append(row)
@@ -578,7 +642,7 @@ def main() -> None:
             "available_views": list(spe.available_views),
         }
 
-    def make_ask(refine: bool, synthesize: bool):
+    def make_ask(refine: bool, synthesize: bool, supervise: bool = False):
         def ask(question: str, use_skills: bool) -> dict:
             namespace = new_namespace()
             before = set(namespace)
@@ -589,6 +653,7 @@ def main() -> None:
                 namespace=namespace,
                 refine_skills=refine,
                 synthesize_skills=synthesize,
+                supervise=supervise,
             )
             return {**result, "namespace": namespace, "before": before}
 
@@ -647,7 +712,11 @@ def main() -> None:
         rows += run_arm(
             arm,
             questions,
-            make_ask(ARM_SETTINGS[arm]["refine"], ARM_SETTINGS[arm].get("synthesize", True)),
+            make_ask(
+                ARM_SETTINGS[arm]["refine"],
+                ARM_SETTINGS[arm].get("synthesize", True),
+                ARM_SETTINGS[arm].get("supervise", False),
+            ),
             timeout_s=args.timeout,
             rows_path=rows_path,
             done=done,

@@ -70,6 +70,9 @@ On permit grant, the SPE Provisioner creates a Postgres schema `permit_<id>` con
 ### Tool-based LLM architecture
 The LLM Gateway uses a tool-calling loop: the LLM can only call approved functions (`search_concept`, `estimate_count`, etc.) which call Phase 1 API endpoints. The LLM has no tool that returns row-level data. Concept IDs are only valid when returned by `search_concept` — the LLM cannot fabricate them and have them execute against real data.
 
+### Supervisor mode
+For questions that need several results joined, a stronger model plans at most three one-view steps (`/chat/spe/plan`), the small model does each step through the ordinary copilot path, and the stronger model writes the code that combines them (`/chat/spe/combine`). Step results may be patient-level, so they stay in a separate workspace inside the SPE and are never copied to the notebook; only the combining code's aggregate result is. The supervisor sees view and column names, the small model's code and the type and column names of each step result, never a value (`apps/llm_gateway/supervisor.py`, `spe_startup.run_supervised`).
+
 ### Docker network isolation
 Each SPE container is connected to its own `--internal` Docker network, and the Postgres container joins that network under the alias `postgres`, so database traffic never crosses a routed network. The SPE container is attached to that network and to nothing else, so it has no route to the internet and cannot resolve outside names. Two connections still cross the boundary, and both go through a second container per permit (`apps/spe_provisioner/egress_proxy.py`), which is on the internal network and on the default `bridge`: it publishes the JupyterLab port on the host and forwards port 8006 to the LLM gateway. It forwards those two fixed addresses only, and holds no data and no database credentials.
 
@@ -113,3 +116,4 @@ All three providers expose the same `chat(messages, tools, system)` interface. T
 | `PROJECTION_SALT` | SPE Provisioner | HMAC salt for pseudo-IDs |
 | `POSTGRES_CONTAINER_NAME` | SPE Provisioner | Docker container name for Postgres |
 | `SPE_IMAGE` | SPE Provisioner | Docker image for JupyterLab SPE |
+| `SUPERVISOR_PROVIDER` | LLM Gateway | Model that plans and combines supervised questions (default: `SKILL_SYNTH_PROVIDER`) |

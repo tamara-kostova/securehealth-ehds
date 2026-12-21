@@ -134,7 +134,19 @@ In a notebook:
 ```python
 result = run_assistant("Count conditions per year")   # ask, run, retry once on error
 reply = ask_assistant("Count conditions per year")    # ask only, nothing is run
+result = run_assistant("How many women born before 1960 had an inpatient visit?",
+                       supervise=True)                # split into steps, then combine
 ```
+
+### Supervisor mode
+
+For a question that needs several results joined, `run_assistant(..., supervise=True)` lets a stronger model coordinate the small one (`docs/figures/supervisor.png`):
+
+1. **Plan.** The supervisor (`SUPERVISOR_PROVIDER`, by default the skill-writing model) splits the question into at most three steps, one view each (`POST /chat/spe/plan`). It sees the question and the view and column names only.
+2. **Steps.** Each step is asked through the ordinary copilot path: the small model, a stored skill if one matches, one retry. A step's result may list patients; it stays in a separate workspace in the SPE as `step1`, `step2`, `step3`.
+3. **Combine.** The supervisor writes the code that joins the step variables (`POST /chat/spe/combine`). It is told each variable's type and column names, never a value; column names it cannot recognise as words from the question, the views or the code are hidden, and errors are masked as everywhere else. The code runs in the SPE, and a result that keeps a person identifier is refused. Only what this code defines is copied back to the notebook.
+
+A one-step plan, an unusable plan, a failed step or failing combining code falls back to the ordinary copilot on the whole question. Stored skills must aggregate, so a step that needs a list of patients is written by the small model itself. Every supervisor call is audit-logged, and `use_skills=False` switches the supervisor off.
 
 Reviewing skills:
 
@@ -165,6 +177,10 @@ The evaluation asks whether skills help on questions the copilot has not seen.
 | `skills` | 48 held-out | As `reuse`, and a failure without a matching skill makes the synthesis model write one for that question |
 | `refine` | 48 held-out | Starts from the same library; a stored skill is revised when code that used it fails |
 | `refine_feedback` | 48 held-out | As `refine`, and an answer that runs but is wrong is reported to the copilot once. The evaluation knows this from the reference; in a real SPE the researcher would have to say so |
+| `supervised` | held-out | As `reuse`, with the supervisor splitting each question into steps (supervisor mode). Compare with `reuse` |
+| `supervised_skills` | held-out | As `skills`, with the supervisor. Compare with `skills` |
+
+`evaluation/questions_multistep.json` holds 12 more questions that need two or three results combined (patients in two views, a condition per sex, a date after a first visit), each with a reference in SQL and in pandas. Run the supervised arms on them with `--questions evaluation/questions_multistep.json`; `check_references` takes the same option.
 
 ```bash
 python -m evaluation.setup_permit        # creates the evaluation permit, writes permit.env
@@ -298,6 +314,7 @@ Key test files for thesis evaluation:
 | `test_projection.py` | Patient subquery is scoped to permitted domains; the CDM-shaped views apply the same filters and hide identifiers; the user can write only to the results schema; teardown drops every schema and the user |
 | `test_skill_synthesis.py` | A failing primary model escalates to skill synthesis; stored skills are reused |
 | `test_skill_pipeline.py` | Unsafe skills are refused; skills are validated by a real run before reuse; the notebook helper and the evaluation harness work |
+| `test_supervisor.py` | Unusable plans are refused; the supervisor sees names, never values; step results that list patients never reach the notebook; every failure falls back to the ordinary copilot |
 
 ## EHDS Compliance
 

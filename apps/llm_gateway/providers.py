@@ -184,6 +184,19 @@ def get_skill_synth_provider() -> LLMProvider:
             return get_provider()
 
 
+def get_supervisor_provider() -> LLMProvider:
+    """Return the model that plans and combines supervised questions."""
+    match settings.supervisor_provider or settings.skill_synth_provider:
+        case "anthropic":
+            return AnthropicProvider()
+        case "openai":
+            return OpenAIProvider()
+        case "ollama":
+            return OllamaProvider()
+        case _:
+            return get_provider()
+
+
 def _to_openai_messages(messages: list[dict]) -> list[dict]:
     """Convert internal tool-call format to OpenAI wire format for conversation history."""
     import json

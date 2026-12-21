@@ -61,6 +61,7 @@ def _post_chat(
     refine_skills: bool = True,
     synthesize_skills: bool = True,
     must_call_skill_id: int | None = None,
+    intermediate_step: bool = False,
 ):
     """One call to the gateway. Returns (reply_text, response_json)."""
     try:
@@ -78,6 +79,7 @@ def _post_chat(
                 "refine_skills": refine_skills,
                 "synthesize_skills": synthesize_skills,
                 "must_call_skill_id": must_call_skill_id,
+                "intermediate_step": intermediate_step,
             },
             timeout=180,
         )
@@ -120,17 +122,20 @@ def _row_level_frames(namespace: dict, before: set) -> list[str]:
     return flagged
 
 
-def execute_code(code: str, namespace: dict) -> str | None:
+def execute_code(code: str, namespace: dict, allow_patient_level: bool = False) -> str | None:
     """Run code in `namespace`. Returns None on success, otherwise a short error text.
 
     A result that keeps a person identifier column counts as a failure: the copilot is
-    meant to produce aggregates.
+    meant to produce aggregates. Only one step of a supervised question may keep one
+    (`allow_patient_level`); it stays in the SPE and a later step aggregates it.
     """
     before = set(namespace)
     try:
         exec(compile(code, "<assistant>", "exec"), namespace)  # noqa: S102
     except Exception as exc:
         return f"{type(exc).__name__}: {exc}"[:500]
+    if allow_patient_level:
+        return None
     flagged = _row_level_frames(namespace, before)
     if flagged:
         return (
@@ -200,6 +205,8 @@ def run_assistant(
     synthesize_skills: bool = True,
     previous_code: str | None = None,
     problem: str | None = None,
+    supervise: bool = False,
+    intermediate_step: bool = False,
 ) -> dict:
     """Ask the copilot, run the code it returns, and retry once if the code fails.
 
@@ -216,6 +223,10 @@ def run_assistant(
     To report that an earlier answer ran but was wrong, pass its code as `previous_code`
     and what was wrong as `problem`; the first request then goes out as a retry.
 
+    With `supervise`, a stronger model first splits the question into steps, each step is
+    asked as above, and the stronger model writes the code that combines their results
+    (see run_supervised). `intermediate_step` marks one such step.
+
     Returns a dict with: ok, attempts, reply, code, error, skill_id, skill_source,
     skill_called, asked_again, skill_service_error. The variables the code defines are left in the notebook namespace.
     """
@@ -225,6 +236,14 @@ def run_assistant(
             namespace = get_ipython().user_ns  # noqa: F821
         except NameError:
             namespace = globals()
+    if supervise and use_skills and problem is None:
+        return run_supervised(
+            question,
+            max_retries=max_retries,
+            namespace=namespace,
+            refine_skills=refine_skills,
+            synthesize_skills=synthesize_skills,
+        )
 
     error = problem
     reply, code, data = "", "", {}
@@ -234,7 +253,13 @@ def run_assistant(
     for _ in range(max_retries + 1):
         attempts += 1
         reply, data = _post_chat(
-            question, use_skills, previous_code, error, refine_skills, synthesize_skills
+            question,
+            use_skills,
+            previous_code,
+            error,
+            refine_skills,
+            synthesize_skills,
+            intermediate_step=intermediate_step,
         )
         last_assistant_response = data
         if not data:
@@ -266,7 +291,12 @@ def run_assistant(
                 _send_skill_feedback(skill_id, False, skill_problem, validation=True)
             elif not calls_skill(code, skill_code):
                 asked_again = True
-                second, _ = _post_chat(question, use_skills, must_call_skill_id=skill_id)
+                second, _ = _post_chat(
+                    question,
+                    use_skills,
+                    must_call_skill_id=skill_id,
+                    intermediate_step=intermediate_step,
+                )
                 if calls_skill(extract_code(second), skill_code):
                     reply, code = second, extract_code(second)
 
@@ -274,7 +304,7 @@ def run_assistant(
         if skill_problem and skill_called:
             error = skill_problem
         else:
-            error = execute_code(code, namespace)
+            error = execute_code(code, namespace, allow_patient_level=intermediate_step)
         if not skill_problem:
             _send_skill_feedback(skill_id, error is None, error, called=skill_called is not False)
         if error is None:
@@ -299,3 +329,211 @@ def run_assistant(
         "asked_again": asked_again,
         "skill_service_error": service_error,
     }
+
+
+# ── Supervisor ───────────────────────────────────────────────────────────────
+
+
+def _post_json(path: str, body: dict, timeout: int = 180) -> dict:
+    """POST to the gateway. Returns the JSON reply, or {"error": ...} when it fails."""
+    try:
+        resp = requests.post(f"{LLM_GATEWAY_URL}{path}", json=body, timeout=timeout)
+    except requests.exceptions.RequestException as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"[:300]}
+    if not resp.ok:
+        try:
+            detail = resp.json().get("detail", resp.text)
+        except ValueError:
+            detail = resp.text
+        return {"error": f"Error {resp.status_code}: {detail}"[:300]}
+    return resp.json()
+
+
+def _snapshot(namespace: dict) -> dict:
+    return {name: id(value) for name, value in namespace.items()}
+
+
+def _step_value(namespace: dict, before: dict, name: str):
+    """The result of one step: its own variable, else `result`, else the last new value."""
+    changed = [
+        key
+        for key, value in namespace.items()
+        if before.get(key) != id(value) and not key.startswith("_") and not callable(value)
+    ]
+    for key in (name, "result"):
+        if key in changed:
+            return namespace[key]
+    for key in reversed(changed):
+        if type(namespace[key]).__name__ not in ("module", "Engine", "Connection"):
+            return namespace[key]
+    return None
+
+
+def _describe(value) -> tuple[str, list[str]]:
+    """What a step variable holds, as the supervisor is told: its type and column names."""
+    if isinstance(value, pd.DataFrame):
+        return f"DataFrame, {len(value.columns)} columns", [str(c) for c in value.columns]
+    if isinstance(value, pd.Series):
+        index = value.index.name or "index"
+        return "Series", [str(index), str(value.name or "value")]
+    return type(value).__name__, []
+
+
+def run_supervised(
+    question: str,
+    max_retries: int = 1,
+    namespace: dict | None = None,
+    refine_skills: bool = True,
+    synthesize_skills: bool = True,
+) -> dict:
+    """Answer a question in steps: the supervisor plans, the copilot does each step,
+    and the supervisor writes the code that combines them.
+
+    The steps run in a copy of the namespace, so their variables (which may list
+    patients) never reach the notebook. Only what the combining code defines is copied
+    back, and that code is held to the usual rule: no person identifier in a result.
+
+    A plan with one step, an unusable plan, a failed step or failed combining code falls
+    back to the ordinary copilot on the whole question; `supervisor["fallback"]` says
+    why, so the evaluation can count it.
+    """
+    if namespace is None:
+        try:
+            namespace = get_ipython().user_ns  # noqa: F821
+        except NameError:
+            namespace = globals()
+    record = {"steps": 0, "steps_with_skill": 0, "fallback": None, "step_error": None}
+
+    def fallback(reason: str, attempts: int = 0, service_error=None) -> dict:
+        record["fallback"] = reason
+        result = run_assistant(
+            question,
+            use_skills=True,
+            max_retries=max_retries,
+            namespace=namespace,
+            refine_skills=refine_skills,
+            synthesize_skills=synthesize_skills,
+        )
+        result["attempts"] = result.get("attempts", 0) + attempts
+        result["supervisor"] = record
+        result["skill_service_error"] = result.get("skill_service_error") or service_error
+        return result
+
+    plan = _post_json(
+        "/chat/spe/plan",
+        {
+            "question": question,
+            "permit_id": PERMIT_ID,
+            "available_views": available_views,
+            "view_schemas": view_schemas,
+            "user_id": PERMIT_ID,
+        },
+    )
+    if plan.get("service_error"):
+        return fallback("supervisor unavailable", service_error=plan["service_error"])
+    steps = plan.get("steps") or []
+    record["steps"] = len(steps)
+    if plan.get("error") or not steps:
+        return fallback("no usable plan")
+    if len(steps) == 1:
+        return fallback("one step")
+
+    work = dict(namespace)
+    attempts = 0
+    done = []
+    first_skill = None
+    for step in steps:
+        work.pop("result", None)
+        before = _snapshot(work)
+        outcome = run_assistant(
+            _step_question(step),
+            use_skills=True,
+            max_retries=max_retries,
+            namespace=work,
+            refine_skills=refine_skills,
+            synthesize_skills=synthesize_skills,
+            intermediate_step=True,
+        )
+        attempts += outcome.get("attempts", 0)
+        if outcome.get("skill_service_error"):
+            return fallback("skill model unavailable", attempts, outcome["skill_service_error"])
+        if outcome.get("skill_called"):
+            record["steps_with_skill"] += 1
+            first_skill = first_skill or (outcome.get("skill_id"), outcome.get("skill_source"))
+        value = _step_value(work, before, step["name"]) if outcome.get("ok") else None
+        if value is None:
+            record["step_error"] = outcome.get("error") or "the step left no result"
+            record["step_code"] = (outcome.get("code") or "")[:1500]
+            return fallback(f"{step['name']} failed", attempts)
+        work[step["name"]] = value
+        kind, columns = _describe(value)
+        done.append({**step, "code": outcome.get("code", ""), "kind": kind, "columns": columns})
+
+    code, error = "", None
+    work.pop("result", None)
+    before_final = _snapshot(work)
+    for _ in range(max_retries + 1):
+        attempts += 1
+        reply = _post_json(
+            "/chat/spe/combine",
+            {
+                "question": question,
+                "permit_id": PERMIT_ID,
+                "view_schemas": view_schemas,
+                "steps": done,
+                "combine": plan.get("combine", ""),
+                "user_id": PERMIT_ID,
+                "previous_code": code or None,
+                "execution_error": error,
+            },
+        )
+        if reply.get("skill_service_error"):
+            return fallback("supervisor unavailable", attempts, reply["skill_service_error"])
+        if reply.get("error"):
+            return fallback("combine failed", attempts)
+        code = extract_code(reply.get("reply", ""))
+        # Clear what a failed attempt defined, so the check below sees every name again.
+        for name in [n for n in work if n not in before_final]:
+            del work[name]
+        error = execute_code(code, work)
+        if error is None:
+            break
+    if error is not None:
+        return fallback("combine failed", attempts)
+
+    # Only what the combining code defined goes back to the notebook, and never a table
+    # that still has a person identifier (execute_code checks new names only, and the
+    # code may have reused a step's name).
+    step_names = {s["name"] for s in done}
+    for name, value in work.items():
+        if name.startswith("_") or name in step_names or before_final.get(name) == id(value):
+            continue
+        if isinstance(value, pd.DataFrame) and any(c in value.columns for c in _ID_COLUMNS):
+            continue
+        namespace[name] = value
+    program = "\n\n".join(
+        [f"# {s['name']}: {s['task']}\n{s['code']}" for s in done] + [f"# combine\n{code}"]
+    )
+    print(f"OK after {attempts} attempt(s), supervised in {len(done)} steps")
+    skill_id, skill_source = first_skill or (None, None)
+    return {
+        "ok": True,
+        "attempts": attempts,
+        "reply": reply.get("reply", ""),
+        "code": program,
+        "error": None,
+        "skill_id": skill_id,
+        "skill_source": skill_source,
+        "skill_called": record["steps_with_skill"] > 0,
+        "asked_again": False,
+        "skill_service_error": None,
+        "supervisor": record,
+    }
+
+
+def _step_question(step: dict) -> str:
+    """The question the copilot gets for one step (mirrors supervisor.step_question)."""
+    text_ = f"{step['task']}\nUse the view {step['view']}."
+    if step.get("result"):
+        text_ += f"\nThe result should be: {step['result']}."
+    return text_ + f"\nAssign the result to a variable named {step['name']}."
