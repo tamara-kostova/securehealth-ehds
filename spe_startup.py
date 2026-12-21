@@ -446,7 +446,7 @@ def run_supervised(
         work.pop("result", None)
         before = _snapshot(work)
         outcome = run_assistant(
-            _step_question(step),
+            _step_question(step, done),
             use_skills=True,
             max_retries=max_retries,
             namespace=work,
@@ -531,9 +531,39 @@ def run_supervised(
     }
 
 
-def _step_question(step: dict) -> str:
-    """The question the copilot gets for one step (mirrors supervisor.step_question)."""
+def _known_columns(columns: list[str], code: str) -> list[str]:
+    """Column names that are safe to name in a question: plain names that the step's
+    own code or a view uses. Anything else (a pivot can turn values into column names)
+    is replaced, as the gateway does for the supervisor (supervisor.safe_columns)."""
+    names = {c for cols in view_schemas.values() for c in cols}
+    out = []
+    for column in columns[:30]:
+        column = str(column)
+        plain = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", column) is not None
+        out.append(column if plain and (column in names or column in code) else "<column>")
+    return out
+
+
+def _step_question(step: dict, earlier: list[dict] | None = None) -> str:
+    """The question the copilot gets for one step.
+
+    Earlier steps are named with their type and column names, so the step can use their
+    variables instead of guessing names. The gateway cannot be imported in the SPE image,
+    so the wording lives here.
+    """
     text_ = f"{step['task']}\nUse the view {step['view']}."
+    if earlier:
+        lines = []
+        for prev in earlier:
+            shape = prev.get("kind") or "a value"
+            columns = _known_columns(prev.get("columns") or [], prev.get("code") or "")
+            if columns:
+                shape += " with columns " + ", ".join(columns)
+            lines.append(f"- {prev['name']}: {shape} ({prev.get('task', '')})")
+        text_ += (
+            "\nEarlier steps already ran. Their results are in these variables; use them "
+            "and do not load that data again:\n" + "\n".join(lines)
+        )
     if step.get("result"):
         text_ += f"\nThe result should be: {step['result']}."
     return text_ + f"\nAssign the result to a variable named {step['name']}."

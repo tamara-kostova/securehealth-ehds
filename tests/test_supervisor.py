@@ -412,3 +412,34 @@ def test_the_multistep_questions_have_both_references():
     assert len(questions) == 12 and {q["id"] for q in questions} == set(MULTISTEP)
     assert all(q["role"] == "heldout" and q["variant"] == "multistep" for q in questions)
     assert all(q["reference_sql"].lstrip().upper().startswith("SELECT") for q in questions)
+
+
+def test_a_later_step_is_told_the_earlier_steps_variables(spe):
+    post, calls = _gateway(
+        {
+            "/chat/spe/plan": TWO_STEPS,
+            "/chat/spe/combine": [{"reply": _code(COMBINE)}],
+            "/chat/spe": [{"reply": _code(WOMEN)}, {"reply": _code(INPATIENT)}],
+        }
+    )
+    with patch.object(spe.requests, "post", side_effect=post):
+        spe.run_assistant("women with an inpatient visit", namespace=_ns(spe), supervise=True)
+    first, second = (body["question"] for url, body in calls if url == "/chat/spe")
+    assert "Earlier steps" not in first
+    assert "- step1: DataFrame, 1 columns with columns pseudo_id (women)" in second
+
+
+def test_column_names_not_known_from_the_code_or_views_are_hidden_from_a_step(spe):
+    question = spe._step_question(
+        {"name": "step2", "view": "visits", "task": "t"},
+        [
+            {
+                "name": "step1",
+                "task": "pivot",
+                "kind": "DataFrame",
+                "code": "step1 = df.pivot(columns='year', values='n')",
+                "columns": ["year", "1987", "Viral sinusitis", "pseudo_id"],
+            }
+        ],
+    )
+    assert "with columns year, <column>, <column>, pseudo_id" in question
