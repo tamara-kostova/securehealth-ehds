@@ -338,6 +338,13 @@ def test_the_generated_code_is_recorded_for_a_hand_check(tmp_path):
     assert entry["printed"] == "7\n"
 
 
+def test_a_list_or_set_of_patients_is_compared_as_one_column():
+    reference = pd.DataFrame({"pseudo_id": ["a", "b", "c"]})
+    assert judge([reference], {"step1": ["c", "a", "b"]}, set(), "") == "variable"
+    assert judge([reference], {"step1": {"a", "b", "c"}}, set(), "") == "variable"
+    assert judge([reference], {"step1": ["a", "b"]}, set(), "") == ""
+
+
 def test_answers_inside_a_dictionary_are_found():
     """The f11a case: the skill returned {"median": ..., "patient_count": ...}."""
     record = {"median": 11.0, "patient_count": 1115, "view_name": "drugs"}

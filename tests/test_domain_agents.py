@@ -262,9 +262,17 @@ def _mcp(tool: str, **arguments):
 
 def test_listing_shows_reusable_skills_of_the_domain_without_code():
     assert _mcp("list_skills", domain="Visit") == [
-        {"name": "count_visits", "description": "count_visits description"},
+        {
+            "name": "count_visits",
+            "description": "count_visits description",
+            "returns": "an aggregate",
+        },
         # Written for conditions, but it takes the view as an argument.
-        {"name": "count_conditions", "description": "count_conditions description"},
+        {
+            "name": "count_conditions",
+            "description": "count_conditions description",
+            "returns": "an aggregate",
+        },
     ]
     assert "error" in _mcp("list_skills", domain="visits; drop")
 

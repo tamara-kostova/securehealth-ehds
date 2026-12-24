@@ -7,6 +7,7 @@ Provides: engine, pd, available_views, ask_assistant(), run_assistant()
 import ast
 import contextlib
 import io
+import itertools
 import os
 import re
 import sys
@@ -54,6 +55,9 @@ except Exception as _e:
 _FENCE = "`" * 3
 _CODE_BLOCK = re.compile(_FENCE + r"(?:python)?\s*\n(.*?)" + _FENCE, re.DOTALL)
 _ID_COLUMNS = ("pseudo_id", "person_id")
+# The projection's pseudonyms are md5 digests.
+_PSEUDONYM = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])", re.IGNORECASE)
+_NOT_DATA = ("module", "Engine", "Connection", "TextClause", "Select")
 
 # Details of the last gateway reply (which skill it used, if any).
 last_assistant_response: dict = {}
@@ -119,72 +123,213 @@ def extract_code(reply: str) -> str:
     return "\n\n".join(b.strip() for b in blocks) if blocks else (reply or "").strip()
 
 
-def _row_level_frames(namespace: dict, before: dict) -> list[str]:
-    """Names of DataFrames the code created or reassigned that carry a person identifier.
+def _shows_identifier(text_: str) -> bool:
+    return _PSEUDONYM.search(text_) is not None
 
-    `before` maps each name to the identity of its value before the code ran, so a name
-    that already existed (for example from a failed first attempt) is checked again when
-    the code assigns a new value to it.
+
+def _is_data(value) -> bool:
+    """Whether a value can be an answer, as opposed to a function, module or connection."""
+    return not callable(value) and type(value).__name__ not in _NOT_DATA
+
+
+def _is_id_column(name, column) -> bool:
+    """Whether a column named `name` identifies patients.
+
+    The views' pseudo_id is text. A numeric column of that name holds counts, as in
+    df.groupby("sex")["pseudo_id"].nunique().reset_index(). An all-empty one is the
+    pseudo_id of an anonymised permit, still one row per patient. person_id is an integer
+    in the CDM views, so it cannot be told from a count and always counts as an ID.
     """
-    flagged = []
-    for name, value in namespace.items():
-        if name.startswith("_") or not isinstance(value, pd.DataFrame):
-            continue
-        if before.get(name) == id(value):
-            continue
-        if any(col in value.columns for col in _ID_COLUMNS):
-            flagged.append(name)
-    return flagged
+    if name not in _ID_COLUMNS:
+        return False
+    counts = pd.api.types.is_numeric_dtype(column) and bool(column.notna().any())
+    return name != "pseudo_id" or not counts
 
 
-class _Tee(io.StringIO):
-    """Keeps a copy of what is printed while still showing it."""
+def _holds_patients(value) -> bool:
+    """Whether a value has one entry per patient, or names patients.
 
-    def __init__(self, shown):
-        super().__init__()
-        self._shown = shown
-
-    def write(self, text_: str) -> int:
-        self._shown.write(text_)
-        return super().write(text_)
-
-
-def _run_answer(code: str, namespace: dict, **options) -> tuple[str | None, str, list[str]]:
-    """execute_code, and what this code printed and which names it assigned.
-
-    Earlier attempts leave their output and variables behind, also when they were refused.
-    The evaluation must not take those for the answer.
+    A table is judged by its ID columns (see _is_id_column) and index names, and anything
+    else by its first entries, where a pseudonym shows.
     """
-    before = dict(namespace)  # holds the values, so that no id is used twice
-    shown = _Tee(sys.stdout)
-    with contextlib.redirect_stdout(shown):
-        error = execute_code(code, namespace, **options)
-    names = [n for n, v in namespace.items() if n not in before or before[n] is not v]
-    return error, shown.getvalue(), names
+    if isinstance(value, pd.DataFrame):
+        if any(name in _ID_COLUMNS for name in value.index.names):
+            return True
+        if any(_is_id_column(name, value.iloc[:, i]) for i, name in enumerate(value.columns)):
+            return True
+        texts = [value[c] for c in value.columns.unique() if value.columns.tolist().count(c) == 1]
+        return any(_holds_patients(c) for c in texts if not pd.api.types.is_numeric_dtype(c))
+    if isinstance(value, (pd.Series, pd.Index)):
+        if isinstance(value, pd.Series):
+            # A count per group may be named after the ID column; an index may not.
+            if any(name in _ID_COLUMNS for name in value.index.names):
+                return True
+            # The ID column itself, taken out of a table, still has the table's row numbers.
+            if _is_id_column(value.name, value) and isinstance(value.index, pd.RangeIndex):
+                return True
+            if _holds_patients(value.index):
+                return True
+        first = value.dropna()[:20] if not isinstance(value, pd.MultiIndex) else value[:20]
+        return any(_shows_identifier(str(v)) for v in first)
+    if isinstance(value, dict):
+        return any(_holds_patients(v) for v in itertools.islice(value.values(), 20)) or any(
+            _shows_identifier(str(k)) for k in itertools.islice(value, 20)
+        )
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_holds_patients(v) for v in itertools.islice(value, 20))
+    if type(value).__name__ in ("DataFrameGroupBy", "SeriesGroupBy"):
+        return True
+    if type(value).__name__ == "ndarray":
+        return any(_shows_identifier(str(v)) for v in value.ravel()[:20])
+    return isinstance(value, str) and _shows_identifier(value)
+
+
+def _assigned_names(code: str) -> list[str]:
+    """Names the code itself assigns, in order, without loop and `with` variables."""
+    found = []
+
+    def visit(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                parts = target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target]
+                for part in parts:
+                    # `df["x"] = ...` changes df, so df counts as assigned, and x does not.
+                    while isinstance(part, (ast.Subscript, ast.Attribute, ast.Starred)):
+                        part = part.value
+                    if isinstance(part, ast.Name):
+                        found.append(part.id)
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    visit(ast.parse(code))
+    return found
+
+
+def _printed_a_number(code: str, printed: str) -> bool:
+    """Whether the output has a number that the code worked out. A digit that the code
+    only wrote in its own text, as in print("Step 1 done"), is not an answer."""
+    literals = {
+        node.value
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    for literal in sorted(literals, key=len, reverse=True):
+        if len(literal) > 1 and re.search(r"\d", literal):
+            printed = printed.replace(literal, " ")
+    return re.search(r"\d", printed) is not None
+
+
+def _refusal(code: str, namespace: dict, before: dict, printed: str) -> str | None:
+    """Why what the code produced is not an answer, or None when it is one.
+
+    Patient-level tables may be used on the way. What counts is the answer: `result` if
+    the code assigned it, and otherwise what it assigned last. A number the code printed
+    is an answer too. Identifiers may not be printed in any case.
+
+    This catches what generated code does by accident. It recognises the views' text
+    pseudonyms and the ID column names, not an identifier that the code has shortened or
+    turned into something else, and not rows that describe a patient without an ID. What
+    a researcher can read is set by the permit's views, and what leaves by the airlock.
+    """
+    changed = {n for n, v in namespace.items() if n not in before or before[n] is not v}
+    names = [
+        n
+        for n in _assigned_names(code)
+        if n in changed and not n.startswith("_") and _is_data(namespace[n])
+    ]
+    if not names:
+        return None
+    answer = "result" if "result" in names else names[-1]
+    if not _holds_patients(namespace[answer]):
+        return None
+    if _printed_a_number(code, printed) and not any(c in printed for c in _ID_COLUMNS):
+        return None
+    return (
+        f"Result {answer} contains a person identifier column; "
+        "aggregate instead of returning one row per person."
+    )
+
+
+_IDS_SHOWN = "The printed output contains person identifiers; print only the aggregate."
+
+
+def _execute(code: str, namespace: dict, allow_patient_level: bool) -> tuple[str | None, str]:
+    """Run code in `namespace`. Returns (error or None, what it printed).
+
+    What the code prints, to stdout or stderr, is held back until it has been checked, and
+    is not shown when it contains person identifiers.
+    """
+    before = dict(namespace)  # holds the values, so an old and a new one cannot be mixed up
+    output, warned = io.StringIO(), io.StringIO()
+    # In a notebook, display() does not go through stdout, where it could be checked.
+    had_display = "display" in namespace
+    if not had_display:
+        namespace["display"] = print
+    ipython = sys.modules.get("IPython.display")
+    ipython_display = getattr(ipython, "display", None)
+    if ipython_display is not None:
+        ipython.display = print
+    error = None
+    try:
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(warned):
+            exec(compile(code, "<assistant>", "exec"), namespace)  # noqa: S102
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"[:500]
+    finally:
+        # Also when the code is interrupted, or the evaluation's time limit ends it.
+        if ipython_display is not None:
+            ipython.display = ipython_display
+        if not had_display and namespace.get("display") is print:
+            del namespace["display"]
+    printed = output.getvalue()
+    hidden = _shows_identifier(printed) or _shows_identifier(warned.getvalue())
+    if error is None and not allow_patient_level:
+        error = _IDS_SHOWN if hidden else _refusal(code, namespace, before, printed)
+    if hidden:
+        print("[output not shown: it contains person identifiers]")
+    else:
+        print(printed, end="")
+        print(warned.getvalue(), end="", file=sys.stderr)
+    return error, printed
 
 
 def execute_code(code: str, namespace: dict, allow_patient_level: bool = False) -> str | None:
     """Run code in `namespace`. Returns None on success, otherwise a short error text.
 
-    A result that keeps a person identifier column counts as a failure: the copilot is
-    meant to produce aggregates. This applies to every table the code assigns, including
-    one stored under a name that already existed. Only one step of a supervised question
-    may keep one (`allow_patient_level`); it stays in the SPE and a later step aggregates it.
+    An answer with one row per person counts as a failure: the copilot is meant to
+    produce aggregates (see _refusal). Only one step of a supervised question may give
+    one (`allow_patient_level`); it stays in the SPE and a later step aggregates it.
     """
-    before = {name: id(value) for name, value in namespace.items()}
-    try:
-        exec(compile(code, "<assistant>", "exec"), namespace)  # noqa: S102
-    except Exception as exc:
-        return f"{type(exc).__name__}: {exc}"[:500]
-    if allow_patient_level:
-        return None
-    flagged = _row_level_frames(namespace, before)
-    if flagged:
-        return (
-            f"Result {flagged[0]} contains a person identifier column; "
-            "aggregate instead of returning one row per person."
-        )
-    return None
+    return _execute(code, namespace, allow_patient_level)[0]
+
+
+def _run_answer(
+    code: str, namespace: dict, allow_patient_level: bool = False
+) -> tuple[str | None, str, list[str]]:
+    """Run code in a workspace of its own and keep what may be kept.
+
+    Returns (error or None, what it printed, the names it left in `namespace`). A failed
+    or refused attempt leaves no variable behind, and neither does a patient-level table
+    that was only used on the way to the answer. The workspace is a shallow copy: code that
+    changes an existing object in place, such as df["x"] = 1, changes the notebook's own.
+    """
+    work = dict(namespace)
+    error, printed = _execute(code, work, allow_patient_level)
+    if error is not None:
+        return error, printed, []
+    names = []
+    for name, value in work.items():
+        if name in namespace and namespace[name] is value:
+            continue
+        if name == "__builtins__" or (not allow_patient_level and _holds_patients(value)):
+            continue
+        names.append(name)
+    for name in names:
+        namespace[name] = work[name]
+    return None, printed, names
 
 
 def calls_skill(code: str, skill_code: str) -> bool:
@@ -199,25 +344,39 @@ def calls_skill(code: str, skill_code: str) -> bool:
     return any(name in called and name not in redefined for name in names)
 
 
-def _validate_skill(data: dict, namespace: dict) -> str | None:
+def _validate_skill(data: dict, namespace: dict, for_step: bool = False) -> str | None:
     """Run a new skill's own example call. Returns what is wrong with the skill, or None.
 
     Everything runs on a copy of the namespace, so the results are not left behind.
+
+    A skill written for a step may return patients. Whether it does is seen here and noted
+    in `data` ("skill_patient_level": true or false), because the model that wrote it may
+    have said nothing, or the wrong thing. Any other skill is refused when it returns
+    patients.
     """
+    allowed = for_step or bool(data.get("skill_patient_level"))
     if data.get("skill_regression_call"):
         # A revised skill must still do what the skill it replaces did.
-        broken = execute_code(data["skill_regression_call"], dict(namespace))
+        broken = execute_code(data["skill_regression_call"], dict(namespace), allowed)
         if broken:
             return f"The revised helper no longer runs its original example call: {broken}"
     if data.get("skill_example_call"):
-        broken = execute_code(data["skill_example_call"], dict(namespace))
+        work = dict(namespace)
+        broken = execute_code(data["skill_example_call"], work, allowed)
         if broken:
             return f"The helper does not run its own example call: {broken}"
+        made = [v for n, v in work.items() if n not in namespace or namespace[n] is not v]
+        data["skill_patient_level"] = any(_holds_patients(value) for value in made)
     return None
 
 
 def _send_skill_feedback(
-    skill_id, ok: bool, error: str | None, called: bool = True, validation: bool = False
+    skill_id,
+    ok: bool,
+    error: str | None,
+    called: bool = True,
+    validation: bool = False,
+    returns_patients: bool | None = None,
 ) -> None:
     if skill_id is None:
         return
@@ -229,6 +388,7 @@ def _send_skill_feedback(
                 "error": error,
                 "called": called,
                 "validation": validation,
+                "returns_patients": returns_patients,
                 "permit_id": PERMIT_ID,
                 "user_id": PERMIT_ID,
             },
@@ -275,7 +435,11 @@ def run_assistant(
     Returns a dict with: ok, attempts, reply, code, error, skill_id, skill_source,
     skill_called, asked_again, skill_service_error, usage (one entry per model call),
     context_exceeded, agent (the domain agent's skills, for a step), and printed and
-    answer_names (what the code that counted printed and assigned). The variables the code defines are left in the notebook namespace.
+    answer_names (what the code that counted printed and assigned).
+
+    The code runs in a workspace of its own. The variables it defines are then left in the
+    notebook, except tables with one row per patient, which it may use on the way to an
+    aggregate but which are thrown away.
     """
     global last_assistant_response
     if namespace is None:
@@ -342,9 +506,15 @@ def run_assistant(
             skill_problem = execute_code(skill_code, namespace)
             is_new = data.get("skill_source") in ("synthesized", "refined")
             if skill_problem is None and is_new:
-                skill_problem = _validate_skill(data, namespace)
+                skill_problem = _validate_skill(data, namespace, intermediate_step)
                 if skill_problem is None and data.get("skill_example_call"):
-                    _send_skill_feedback(skill_id, True, None, validation=True)
+                    _send_skill_feedback(
+                        skill_id,
+                        True,
+                        None,
+                        validation=True,
+                        returns_patients=bool(data.get("skill_patient_level")),
+                    )
             if skill_problem:
                 _send_skill_feedback(skill_id, False, skill_problem, validation=True)
             elif not calls_skill(code, skill_code):
@@ -372,7 +542,17 @@ def run_assistant(
                 code, namespace, allow_patient_level=intermediate_step
             )
         if not skill_problem:
-            _send_skill_feedback(skill_id, error is None, error, called=skill_called is not False)
+            # A new skill without an example call is first seen at work here.
+            unseen = skill_code and is_new and not data.get("skill_example_call")
+            _send_skill_feedback(
+                skill_id,
+                error is None,
+                error,
+                called=skill_called is not False,
+                returns_patients=(
+                    True if unseen and any(_holds_patients(namespace[n]) for n in names) else None
+                ),
+            )
         if error is None:
             break
         previous_code = code
@@ -400,6 +580,69 @@ def run_assistant(
         "printed": printed,
         "answer_names": names,
     }
+
+
+def write_skill(
+    question: str,
+    result: dict,
+    namespace: dict,
+    agent_view: str | None = None,
+    attempts: int = 2,
+) -> dict:
+    """Have a skill written for a question that run_assistant has answered, also when the
+    answer was fine. This is how a library is built on purpose; it changes no answer.
+
+    `agent_view` is the view of a step, whose skill may return patients. The skill is
+    tested by running its own example call. If that fails it is rejected, and one more is
+    written with the error. Returns {"status", "skill_id", "skill_service_error", "usage"},
+    where status is "validated", "rejected" or "none" (nothing usable was written), and
+    "error" when the gateway refused the request.
+    """
+    code, error = result.get("code") or "", result.get("error")
+    schemas = {agent_view: view_schemas.get(agent_view, [])} if agent_view else view_schemas
+    out = {"status": "none", "skill_id": None, "skill_service_error": None, "usage": []}
+    for _ in range(attempts):
+        data = _post_json(
+            "/skills/write",
+            {
+                "question": question,
+                "permit_id": PERMIT_ID,
+                "code": code,
+                "execution_error": error,
+                "view_schemas": schemas,
+                "user_id": PERMIT_ID,
+                "intermediate_step": agent_view is not None,
+            },
+        )
+        out["usage"] += data.get("usage") or []
+        out["skill_service_error"] = data.get("skill_service_error")
+        if out["skill_service_error"]:
+            return out
+        if data.get("error"):
+            # The gateway refused or did not answer this request. That is this question's
+            # problem, not a model that is down, so it must not stop a run.
+            out["error"] = data["error"]
+            return out
+        if data.get("skill_id") is None:
+            continue
+        out["skill_id"] = data["skill_id"]
+        work = dict(namespace)
+        problem = execute_code(data["skill_code"], work)
+        if problem is None and not data.get("skill_example_call"):
+            problem = "The skill has no example call to test it with."
+        problem = problem or _validate_skill(data, work, for_step=agent_view is not None)
+        _send_skill_feedback(
+            data["skill_id"],
+            problem is None,
+            problem,
+            validation=True,
+            returns_patients=None if problem else bool(data.get("skill_patient_level")),
+        )
+        out["status"] = "rejected" if problem else "validated"
+        if problem is None:
+            break
+        code, error = f"{data['skill_code']}\n\n{data.get('skill_example_call') or ''}", problem
+    return out
 
 
 # ── Supervisor ───────────────────────────────────────────────────────────────
@@ -467,7 +710,8 @@ def run_supervised(
 
     The steps run in a copy of the namespace, so their variables (which may list
     patients) never reach the notebook. Only what the combining code defines is copied
-    back, and that code is held to the usual rule: no person identifier in a result.
+    back, under the same rule as any other copilot code: it may use patient-level tables
+    on the way, but the answer and the printed output must be aggregates.
 
     A plan with one step, an unusable plan, a failed step or failed combining code falls
     back to the ordinary copilot on the whole question; `supervisor["fallback"]` says
@@ -555,7 +799,6 @@ def run_supervised(
 
     code, error = "", None
     work.pop("result", None)
-    before_final = _snapshot(work)
     for _ in range(max_retries + 1):
         attempts += 1
         reply = _post_json(
@@ -577,30 +820,21 @@ def run_supervised(
         if reply.get("error") or reply.get("context_exceeded"):
             return fallback("combine failed", attempts)
         code = extract_code(reply.get("reply", ""))
-        # Clear what a failed attempt defined, so the check below sees every name again.
-        for name in [n for n in work if n not in before_final]:
-            del work[name]
-        error, printed = "The reply contained no code.", ""
+        error, printed, made = "The reply contained no code.", "", []
         if code.strip():
-            error, printed, _ = _run_answer(code, work)
+            error, printed, made = _run_answer(code, work)
         if error is None:
             break
     if error is not None:
         record["step_error"], record["step_code"] = error, code[:1500]
         return fallback("combine failed", attempts)
 
-    # Only what the combining code defined goes back to the notebook, and never a table
-    # that still has a person identifier (execute_code checks new names only, and the
-    # code may have reused a step's name).
+    # Only what the combining code defined goes back to the notebook, without the steps'
+    # own variables. _run_answer has already left out every patient-level value.
     step_names = {s["name"] for s in done}
-    names = []
-    for name, value in work.items():
-        if name.startswith("_") or name in step_names or before_final.get(name) == id(value):
-            continue
-        if isinstance(value, pd.DataFrame) and any(c in value.columns for c in _ID_COLUMNS):
-            continue
-        namespace[name] = value
-        names.append(name)
+    names = [n for n in made if not n.startswith("_") and n not in step_names]
+    for name in names:
+        namespace[name] = work[name]
     program = "\n\n".join(
         [f"# {s['name']}: {s['task']}\n{s['code']}" for s in done] + [f"# combine\n{code}"]
     )

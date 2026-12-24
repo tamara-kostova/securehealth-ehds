@@ -51,9 +51,8 @@ Write Python that combines those variables into the answer to the question:
   them and do not run the steps again. Query a view only if a step result is missing
   something.
 - The answer must be an aggregate: a number, or a small table of counts or averages.
-  Never leave one row per patient in a variable, not even on the way to the answer, and
-  do not print patient identifiers. Go from the step variables to the aggregate in one
-  expression, for example:
+  You may use tables with one row per patient on the way; they are thrown away. Never
+  assign one to `result`, and never print one. For example:
     result = len(set(step1["pseudo_id"]) & set(step2["pseudo_id"]))   # DataFrames
     result = len(set(step1) & set(step2))                             # lists
     result = step1.merge(step2, on="pseudo_id").groupby("<column>").size().reset_index(name="n")

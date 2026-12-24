@@ -34,8 +34,9 @@ You have a library of tested helper functions for this view, behind two tools:
 A loaded function is not a tool. It is a Python function ALREADY DEFINED in the kernel:
 call it in your code, passing the pre-loaded `engine` and `pd` objects themselves; do not
 define it again and do not copy its body.
-Helper functions return aggregates (counts, averages, small tables). When the step asks for
-a list of patients, or none fits, load nothing and write the code yourself.
+Each function says what it returns: an aggregate (counts, averages, small tables) or one row
+per patient. Load one only if it returns what this step asks for. If none does, load nothing
+and write the code yourself.
 When you are done with the tools, reply with one Python code block."""
 
 
@@ -57,23 +58,29 @@ class AgentReply:
         }
 
 
+# Arguments of the MCP tools that are not the model's to choose. They are left out of what
+# it sees and filled in when a tool is called.
+_SET_BY_GATEWAY = ("domain", "for_step")
+
+
 def _agent_tools(listed) -> list[dict]:
-    """The MCP server's tools as the model sees them. The domain is not the model's to
-    choose, so it is left out here and filled in when the tool is called."""
+    """The MCP server's tools as the model sees them."""
     tools = []
     for tool in listed:
         schema = dict(tool.input_schema)
         schema["properties"] = {
-            k: v for k, v in schema.get("properties", {}).items() if k != "domain"
+            k: v for k, v in schema.get("properties", {}).items() if k not in _SET_BY_GATEWAY
         }
-        schema["required"] = [k for k in schema.get("required", []) if k != "domain"]
+        schema["required"] = [k for k in schema.get("required", []) if k not in _SET_BY_GATEWAY]
         tools.append(
             {"name": tool.name, "description": tool.description or "", "input_schema": schema}
         )
     return tools
 
 
-async def _converse(content: str, system: str, domain: str, user_id: str) -> AgentReply:
+async def _converse(
+    content: str, system: str, domain: str, user_id: str, for_step: bool
+) -> AgentReply:
     from openai import BadRequestError
 
     provider = get_provider()
@@ -125,7 +132,7 @@ async def _converse(content: str, system: str, domain: str, user_id: str) -> Age
                             {"note": "Already loaded. Now write Python code that calls it."}
                         )
                     elif call["name"] in names:
-                        arguments = {**call["input"], "domain": domain}
+                        arguments = {**call["input"], "domain": domain, "for_step": for_step}
                         result = await mcp.call_tool(call["name"], arguments)
                         text = "".join(getattr(c, "text", "") for c in result.content)
                         if call["name"] == "load_skill" and not result.is_error:
@@ -150,10 +157,14 @@ def _remember(out: AgentReply, data: dict) -> None:
     out.loaded.append(Skill(**data))
 
 
-def run_domain_agent(content: str, view: str, system: str, user_id: str) -> AgentReply:
-    """Let the agent of `view`'s domain answer one step. `content` is all it is told."""
+def run_domain_agent(
+    content: str, view: str, system: str, user_id: str, for_step: bool = False
+) -> AgentReply:
+    """Let the agent of `view`'s domain answer one step. `content` is all it is told.
+
+    With `for_step` it is also offered the skills that return patients."""
     domain = view_domain(view)
     if domain is None:
         raise ValueError(f"no agent for the view {view!r}")
     note = _AGENT_NOTE.format(domain=domain, view=view)
-    return asyncio.run(_converse(content, system + note, domain, user_id))
+    return asyncio.run(_converse(content, system + note, domain, user_id, for_step))

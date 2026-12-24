@@ -7,6 +7,8 @@ looks only at the source (the code is never executed here).
 
 The check is deliberately strict: a skill is one function that queries the permit's
 views through the engine it is given and returns an aggregate. Anything else is refused.
+The one exception is a skill written for a step of a supervised question: it may return
+patients, and is marked so that nothing but such steps gets it (skills.returns_patients).
 """
 
 import ast
@@ -52,6 +54,7 @@ _SQL_WRITE = re.compile(
     re.IGNORECASE,
 )
 _SQL_SELECT = re.compile(r"\bselect\b", re.IGNORECASE)
+_SQL_SELECT_STAR = re.compile(r"\bselect\s+(distinct\s+)?(\w+\.)?\*", re.IGNORECASE)
 _SQL_AGGREGATE = re.compile(
     r"\bgroup\s+by\b|\blimit\s+\d+|\b(count|sum|avg|min|max|stddev|variance|percentile_cont)\s*\(",
     re.IGNORECASE,
@@ -82,8 +85,12 @@ def _string_literals(tree: ast.AST) -> list[str]:
     return out
 
 
-def check_skill_code(code: str) -> list[str]:
-    """Return the reasons this skill must not be stored. An empty list means it passed."""
+def check_skill_code(code: str, returns_patients: bool = False) -> list[str]:
+    """Return the reasons this skill must not be stored. An empty list means it passed.
+
+    A skill marked `returns_patients` need not aggregate, but must name the columns it
+    selects. Every other rule holds for it too.
+    """
     try:
         tree = ast.parse(code)
     except SyntaxError as exc:
@@ -146,11 +153,37 @@ def check_skill_code(code: str) -> list[str]:
     sql_parts = [s for s in literals if _SQL_SELECT.search(s)]
     if any(_SQL_WRITE.search(s) for s in sql_parts):
         problems.append("SQL may only read data")
-    if sql_parts and not _SQL_AGGREGATE.search(" ".join(literals)):
+    if returns_patients:
+        if any(_SQL_SELECT_STAR.search(s) for s in sql_parts):
+            problems.append("a SELECT must name its columns, not use *")
+    elif sql_parts and not _SQL_AGGREGATE.search(" ".join(literals)):
         problems.append("every SELECT must aggregate (GROUP BY or an aggregate) or use LIMIT")
 
     # Keep the order, drop repeats.
     return list(dict.fromkeys(problems))
+
+
+def fixed_codes(code: str, question: str) -> list[str]:
+    """Numbers of the question (concept codes, years) that are written into the function.
+
+    Such a function answers this one question only. A default value is fine, because a
+    caller can replace it, and so is a mention in the docstring.
+    """
+    tree = ast.parse(code)
+    skipped: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            skipped.add(id(node.value))
+        if isinstance(node, ast.arguments):
+            for default in [*node.defaults, *(d for d in node.kw_defaults if d)]:
+                skipped |= {id(n) for n in ast.walk(default)}
+    written = {
+        number
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and id(node) not in skipped
+        for number in re.findall(r"\d{4,}", str(node.value))
+    }
+    return sorted(written & set(re.findall(r"\d{4,}", question)))
 
 
 def is_safe_example_call(example: str, name: str) -> bool:

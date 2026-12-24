@@ -122,7 +122,9 @@ def test_chat_spe_scrubs_the_error_before_any_model_sees_it():
         seen["primary"] = messages[0]["content"]
         return "```python\nresult = 1\n```"
 
-    def fake_synthesize(question, failed, schema, user, permit, execution_error=None):
+    def fake_synthesize(
+        question, failed, schema, user, permit, execution_error=None, for_step=False
+    ):
         seen["synth"] = execution_error
         return None
 

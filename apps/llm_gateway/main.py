@@ -37,7 +37,7 @@ from .providers import (
 )
 from .skill_mcp import reusable_in
 from .skill_mcp import server as skill_server
-from .skill_safety import check_skill_code, is_safe_example_call
+from .skill_safety import check_skill_code, fixed_codes, is_safe_example_call
 from .skills import (
     STATUSES,
     Skill,
@@ -136,6 +136,11 @@ do not replace "pseudo_id" with "person_id").
 Never generate code that selects all rows without aggregation (no bare SELECT * without GROUP BY or LIMIT).
 Never generate code that exports data outside the environment.
 Always produce complete, runnable code — no placeholder comments like "# load your data here".
+"""
+
+# For whole questions. A step of a supervised question has _STEP_NOTE instead.
+_ANSWER_NOTE = """The answer must be an aggregate, assigned to `result`. A table with one row per patient may be
+used on the way to it, but must not be the answer and must not be printed.
 """
 
 # ── PII guardrail ──────────────────────────────────────────────────────────────
@@ -256,6 +261,9 @@ class ChatResponse(BaseModel):
     # One line that calls the skill for the question it was written for. The notebook
     # helper runs it to validate a new skill by itself.
     skill_example_call: str | None = None
+    # True for a skill that returns patients (only ever given to a step). Any other skill
+    # is rejected by the notebook helper when its example call returns patients.
+    skill_patient_level: bool = False
     # Set when the synthesis model could not be reached (for example no credits left), so
     # the caller can tell that from a model that had nothing to offer.
     skill_service_error: str | None = None
@@ -267,6 +275,29 @@ class ChatResponse(BaseModel):
     agent: dict | None = None
 
 
+class SkillWriteRequest(BaseModel):
+    question: str
+    permit_id: str
+    # The code that answered the question, and its error if it failed.
+    code: str = ""
+    execution_error: str | None = None
+    view_schemas: dict[str, list[str]] = {}
+    user_id: str = "anonymous"
+    # The question is one step of a supervised question, so the skill may return patients.
+    intermediate_step: bool = False
+
+
+class SkillWriteResponse(BaseModel):
+    # Without an id, no usable skill was written.
+    skill_id: int | None = None
+    skill_name: str | None = None
+    skill_code: str | None = None
+    skill_example_call: str | None = None
+    skill_patient_level: bool = False
+    skill_service_error: str | None = None
+    usage: list[dict] = []
+
+
 class SkillFeedback(BaseModel):
     ok: bool
     # False when the code that ran did not call the skill; its outcome is then logged
@@ -274,6 +305,9 @@ class SkillFeedback(BaseModel):
     called: bool = True
     # True when the skill's own example call was run, not the primary LLM's code.
     validation: bool = False
+    # Whether the skill was seen to return patients; unset when it was not looked at. The
+    # mark follows what was seen, whatever the skill's author said (skills.record_outcome).
+    returns_patients: bool | None = None
     error: str | None = None
     permit_id: str = "unknown"
     user_id: str = "anonymous"
@@ -300,6 +334,7 @@ class SkillOut(BaseModel):
     parent_id: int | None = None
     superseded_by: int | None = None
     domain: str = ""
+    returns_patients: bool = False
 
 
 def _skill_out(skill: Skill) -> SkillOut:
@@ -318,6 +353,7 @@ def _skill_out(skill: Skill) -> SkillOut:
         parent_id=skill.parent_id,
         superseded_by=skill.superseded_by,
         domain=skill_domain(skill),
+        returns_patients=skill.returns_patients,
     )
 
 
@@ -340,6 +376,15 @@ Rules for the generated function:
 A function that breaks these rules is discarded by an automatic check.
 
 Respond ONLY with a JSON object — no markdown fences, no extra text."""
+
+# Added when the helper is for one step of a supervised question.
+_SKILL_STEP_NOTE = """
+
+This task is ONE STEP of a larger analysis. If the step asks for patients, the function may
+return them: a DataFrame with one row per patient, with pseudo_id and only the columns the
+step asks for (this replaces the "always aggregate" rule; still no SELECT *). Then add
+"returns_patients": true to the JSON. If the step asks for counts or averages, aggregate as
+usual and leave it out."""
 
 
 class SkillServiceError(Exception):
@@ -368,18 +413,32 @@ def _synthesize_skill(
     user_id: str,
     permit_id: str,
     execution_error: str | None = None,
+    for_step: bool = False,
+    failed: bool = True,
 ) -> Skill | None:
-    """Ask the skill-synthesis LLM to produce a reusable function for this task."""
+    """Ask the skill-synthesis LLM to produce a reusable function for this task.
+
+    Only for a step of a supervised question (`for_step`) may the function return
+    patients. It is then marked, and offered to other steps only.
+
+    With `failed` false the reply is code that ran, and the skill is written all the same,
+    to extend the library (see `skill_write`).
+    """
     import json as _json
 
     error_block = (
         f"ERROR WHEN THE ATTEMPT WAS RUN:\n{execution_error}\n\n" if execution_error else ""
     )
     prompt = (
-        "A smaller LLM failed to generate analysis code for this health data task.\n\n"
-        f"TASK:\n{question}\n\n"
-        f"FAILED ATTEMPT:\n{failed_reply}\n\n"
-        f"{error_block}"
+        (
+            "A smaller LLM failed to generate analysis code for this health data task.\n\n"
+            if failed
+            else "A smaller LLM wrote the code below for this health data task. It ran, but it "
+            "may still be wrong: check it against the task.\n\n"
+        )
+        + f"TASK:\n{question}\n\n"
+        + f"{'FAILED ATTEMPT' if failed else 'ITS CODE'}:\n{failed_reply}\n\n"
+        + f"{error_block}"
         f"View schema context:\n{schema_info or 'not provided'}\n\n"
         "Synthesize a reusable Python helper function.\n"
         "Return ONLY this JSON (no markdown):\n"
@@ -390,7 +449,8 @@ def _synthesize_skill(
     )
 
     try:
-        response = _call_synth_model(prompt, _SKILL_SYNTH_SYSTEM)
+        system = _SKILL_SYNTH_SYSTEM + (_SKILL_STEP_NOTE if for_step else "")
+        response = _call_synth_model(prompt, system)
         raw = response.content.strip()
         raw = re.sub(r"^```[a-z]*\n?", "", raw)
         raw = re.sub(r"\n?```$", "", raw.strip())
@@ -402,8 +462,12 @@ def _synthesize_skill(
             trigger_keywords=data.get("trigger_keywords", []),
             status="candidate",
             source_provider=settings.skill_synth_provider,
+            returns_patients=for_step and data.get("returns_patients") is True,
         )
-        problems = check_skill_code(skill.code)
+        problems = check_skill_code(skill.code, returns_patients=skill.returns_patients)
+        if problems and for_step and not check_skill_code(skill.code, returns_patients=True):
+            # Its only fault is that it lists patients, which a step's skill may do.
+            skill.returns_patients, problems = True, []
         if problems:
             log_event(
                 "llm.skill_rejected",
@@ -422,7 +486,11 @@ def _synthesize_skill(
             "llm.skill_synthesized",
             actor=user_id,
             resource_id=permit_id,
-            details={"skill": skill.name, "synth_provider": settings.skill_synth_provider},
+            details={
+                "skill": skill.name,
+                "synth_provider": settings.skill_synth_provider,
+                "returns_patients": skill.returns_patients,
+            },
         )
         return skill
     except Exception as exc:
@@ -501,7 +569,9 @@ def _refine_skill(
         )
 
     try:
-        response = _call_synth_model(prompt, _SKILL_REFINE_SYSTEM)
+        # The revision returns what the stored function returns: patients or an aggregate.
+        system = _SKILL_REFINE_SYSTEM + (_SKILL_STEP_NOTE if old.returns_patients else "")
+        response = _call_synth_model(prompt, system)
         raw = response.content.strip()
         raw = re.sub(r"^```[a-z]*\n?", "", raw)
         raw = re.sub(r"\n?```$", "", raw.strip())
@@ -515,7 +585,7 @@ def _refine_skill(
             return None
         if code.strip() == old.code.strip():
             return None
-        problems = check_skill_code(code)
+        problems = check_skill_code(code, returns_patients=old.returns_patients)
         if problems:
             _discard(problems)
             return None
@@ -527,6 +597,7 @@ def _refine_skill(
             status="candidate",
             source_provider=settings.skill_synth_provider,
             parent_id=old.skill_id,
+            returns_patients=old.returns_patients,
             # It is found for the questions its parent was found for: it takes its place.
             embedding=old.embedding,
         )
@@ -712,6 +783,7 @@ def _ask_to_call(skill: Skill, context_block: str, req: SPEChatRequest) -> ChatR
         skill_name=skill.name,
         skill_code=skill.code,
         skill_example_call=skill.example_call or None,
+        skill_patient_level=skill.returns_patients,
     )
 
 
@@ -855,13 +927,31 @@ def chat_spe(req: SPEChatRequest):
     return out
 
 
+def _scrubbed_error(req: SPEChatRequest | SkillWriteRequest, code: str | None, views) -> str:
+    """The error text without data. It was produced inside the SPE and can quote values, so
+    only what was already outside is kept: the question, the model's own code, the view and
+    column names, and stored skill code."""
+    return scrub_error(
+        req.execution_error,
+        known_words(
+            req.question,
+            code,
+            *views,
+            *req.view_schemas,
+            *(col for cols in req.view_schemas.values() for col in cols),
+            *(f"{s.code}\n{s.example_call or ''}" for s in list_skills()),
+        ),
+    )
+
+
 def _previous_agent_skill(req: SPEChatRequest) -> list[Skill]:
     """On a retry of an agent's step: the stored skill that its failed code called."""
     domain = view_domain(req.agent_view or "")
     called = called_functions(req.previous_code or "") if req.execution_error else set()
     if not domain or not called:
         return []
-    return [s for s in reusable_in(domain) if called_functions(s.code, defined=True) & called]
+    offered = reusable_in(domain, for_step=req.intermediate_step)
+    return [s for s in offered if called_functions(s.code, defined=True) & called]
 
 
 def _chat_spe(req: SPEChatRequest) -> ChatResponse:
@@ -899,20 +989,7 @@ def _chat_spe(req: SPEChatRequest) -> ChatResponse:
         )
 
     if req.execution_error:
-        # The error was produced inside the SPE and can quote data. Keep only what was
-        # already outside it: the question, the model's own code, the view and column
-        # names, and stored skill code.
-        req.execution_error = scrub_error(
-            req.execution_error,
-            known_words(
-                req.question,
-                req.previous_code,
-                *req.available_views,
-                *req.view_schemas,
-                *(col for cols in req.view_schemas.values() for col in cols),
-                *(f"{s.code}\n{s.example_call or ''}" for s in list_skills()),
-            ),
-        )
+        req.execution_error = _scrubbed_error(req, req.previous_code, req.available_views)
 
     agent_mode = req.use_skills and req.agent_view is not None
     visible = [req.agent_view] if agent_mode else req.available_views
@@ -927,6 +1004,8 @@ def _chat_spe(req: SPEChatRequest) -> ChatResponse:
         offered = get_skill(req.must_call_skill_id)
         if offered is None or offered.status in ("rejected", "superseded"):
             raise HTTPException(404, "No usable skill with this id")
+        if offered.returns_patients and not req.intermediate_step:
+            raise HTTPException(404, "This skill is for steps of a supervised question only")
         if agent_mode:
             offered = for_domain(offered, view_domain(req.agent_view)) or offered
         return _ask_to_call(offered, context_block, req)
@@ -941,6 +1020,8 @@ def _chat_spe(req: SPEChatRequest) -> ChatResponse:
     def _answer(system: str) -> str:
         if req.intermediate_step:
             system += _STEP_NOTE
+        else:
+            system += "\n\n" + _ANSWER_NOTE
         return _run_tool_loop(
             messages=[{"role": "user", "content": user_content}],
             system=system,
@@ -961,6 +1042,7 @@ def _chat_spe(req: SPEChatRequest) -> ChatResponse:
                 req.user_id,
                 req.permit_id,
                 execution_error=req.execution_error,
+                for_step=req.intermediate_step,
             )
         except SkillServiceError as exc:
             service_error = str(exc)  # the researcher still gets the primary LLM's answer
@@ -982,6 +1064,7 @@ def _chat_spe(req: SPEChatRequest) -> ChatResponse:
                 statuses=reusable_statuses(settings.skill_require_approval),
                 query_embedding=embed(req.question),
                 min_similarity=settings.skill_min_similarity,
+                for_step=req.intermediate_step,
             )
         if matching:
             skill, source = matching[0], "cached"
@@ -1019,8 +1102,10 @@ def _chat_spe(req: SPEChatRequest) -> ChatResponse:
     agent: AgentReply | None = None
     helpers = ""
     if agent_mode and skill is None:
-        system = _MODE_B_SYSTEM + (_STEP_NOTE if req.intermediate_step else "")
-        agent = run_domain_agent(user_content, req.agent_view, system, req.user_id)
+        system = _MODE_B_SYSTEM + (_STEP_NOTE if req.intermediate_step else "\n" + _ANSWER_NOTE)
+        agent = run_domain_agent(
+            user_content, req.agent_view, system, req.user_id, for_step=req.intermediate_step
+        )
         reply = agent.reply
         if agent.used:
             # Every helper the code calls is defined; the first stands for the reply.
@@ -1054,6 +1139,7 @@ def _chat_spe(req: SPEChatRequest) -> ChatResponse:
         skill_code=helpers or (skill.code if skill else None),
         skill_regression_call=regression_call,
         skill_example_call=(skill.example_call or None) if skill else None,
+        skill_patient_level=bool(skill and skill.returns_patients),
         skill_service_error=service_error,
         agent=agent.summary() if agent else None,
     )
@@ -1070,6 +1156,71 @@ def skills_list(status: str | None = None):
     return [_skill_out(s) for s in list_skills(status)]
 
 
+def _write_general_skill(req: SkillWriteRequest) -> Skill | None:
+    """A skill for the library. One that has the question's own codes written into it is of
+    no use to other questions, so it is written once more, and then dropped."""
+    code, error = req.code, req.execution_error
+    for _ in range(2):
+        skill = _synthesize_skill(
+            req.question,
+            code,
+            _schema_text(req.view_schemas),
+            req.user_id,
+            req.permit_id,
+            execution_error=error,
+            for_step=req.intermediate_step,
+            failed=bool(error),
+        )
+        fixed = fixed_codes(skill.code, req.question) if skill else []
+        if not fixed:
+            return skill
+        code = skill.code
+        error = (
+            f"The function has {', '.join(fixed)} written into it, so it works for this task "
+            "only. Take each of these values as an argument, give the function a name without "
+            "them, and pass them in example_call."
+        )
+    log_event(
+        "llm.skill_rejected",
+        actor=req.user_id,
+        resource_id=req.permit_id,
+        details={"skill": skill.name, "stage": "generality", "reasons": [f"fixed: {fixed}"[:200]]},
+    )
+    return None
+
+
+@app.post("/skills/write", response_model=SkillWriteResponse)
+def skill_write(req: SkillWriteRequest):
+    """Have a skill written for a question whether or not the primary LLM failed it.
+
+    /chat/spe writes one only after a failure. This builds a library on purpose, one skill
+    per question. The skill is a candidate like any other: it passed the static check, and
+    the caller must run its example call and report through /skills/{id}/feedback.
+    """
+    _screen(req.user_id, req.permit_id, req.question, req.execution_error, req.code)
+    if req.execution_error:
+        req.execution_error = _scrubbed_error(req, req.code, [])
+    with collect_calls() as usage:
+        try:
+            skill = _write_general_skill(req)
+        except SkillServiceError as exc:
+            return SkillWriteResponse(skill_service_error=str(exc))
+        except ContextLimitError:
+            skill = None
+    if skill:
+        store_skill(skill)
+    if skill is None or skill.skill_id is None:
+        return SkillWriteResponse(usage=usage)
+    return SkillWriteResponse(
+        skill_id=skill.skill_id,
+        skill_name=skill.name,
+        skill_code=skill.code,
+        skill_example_call=skill.example_call or None,
+        skill_patient_level=skill.returns_patients,
+        usage=usage,
+    )
+
+
 @app.post("/skills/{skill_id}/feedback", response_model=SkillOut)
 def skill_feedback(skill_id: int, body: SkillFeedback):
     """Called from an SPE after code that used this skill was run.
@@ -1077,7 +1228,7 @@ def skill_feedback(skill_id: int, body: SkillFeedback):
     The first successful run validates a candidate skill; a failed run rejects it. Code
     that never called the skill changes nothing.
     """
-    skill = record_outcome(skill_id, body.ok, body.called)
+    skill = record_outcome(skill_id, body.ok, body.called, body.returns_patients)
     if skill is None:
         raise HTTPException(404, "Skill not found")
     log_event(
@@ -1089,6 +1240,7 @@ def skill_feedback(skill_id: int, body: SkillFeedback):
             "ok": body.ok,
             "called": body.called,
             "validation": body.validation,
+            "returns_patients": skill.returns_patients,
             "status": skill.status,
             # Masked like any SPE error; the skill's own code is not data, so the
             # column and argument names it uses stay readable in the log.

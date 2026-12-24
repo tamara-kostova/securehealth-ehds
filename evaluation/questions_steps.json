@@ -1,0 +1,102 @@
+[
+ {
+  "id": "s01",
+  "family": "patients_with_condition",
+  "role": "step",
+  "variant": "step",
+  "view": "conditions",
+  "question": "Find the patients with condition 4281516.",
+  "result": "one row per patient, with column pseudo_id",
+  "reference_sql": "SELECT DISTINCT pseudo_id FROM conditions WHERE condition_concept_id = 4281516"
+ },
+ {
+  "id": "s02",
+  "family": "first_condition_date",
+  "role": "step",
+  "variant": "step",
+  "view": "conditions",
+  "question": "Find the date of each patient's first record of condition 4059634.",
+  "result": "one row per patient, with columns pseudo_id and first_date",
+  "reference_sql": "SELECT pseudo_id, MIN(condition_start_date) AS first_date FROM conditions WHERE condition_concept_id = 4059634 GROUP BY pseudo_id"
+ },
+ {
+  "id": "s03",
+  "family": "patients_with_drug",
+  "role": "step",
+  "variant": "step",
+  "view": "drugs",
+  "question": "Find the patients with at least one exposure to drug 1115171.",
+  "result": "one row per patient, with column pseudo_id",
+  "reference_sql": "SELECT DISTINCT pseudo_id FROM drugs WHERE drug_concept_id = 1115171"
+ },
+ {
+  "id": "s04",
+  "family": "drug_records_per_patient",
+  "role": "step",
+  "variant": "step",
+  "view": "drugs",
+  "question": "Count each patient's exposure records of drug 19080128.",
+  "result": "one row per patient, with columns pseudo_id and n",
+  "reference_sql": "SELECT pseudo_id, COUNT(*) AS n FROM drugs WHERE drug_concept_id = 19080128 GROUP BY pseudo_id"
+ },
+ {
+  "id": "s05",
+  "family": "patients_with_measurement",
+  "role": "step",
+  "variant": "step",
+  "view": "measurements",
+  "question": "Find the patients with at least one record of measurement 3012030.",
+  "result": "one row per patient, with column pseudo_id",
+  "reference_sql": "SELECT DISTINCT pseudo_id FROM measurements WHERE measurement_concept_id = 3012030"
+ },
+ {
+  "id": "s06",
+  "family": "last_measurement_date",
+  "role": "step",
+  "variant": "step",
+  "view": "measurements",
+  "question": "Find the date of each patient's last measurement record.",
+  "result": "one row per patient, with columns pseudo_id and last_date",
+  "reference_sql": "SELECT pseudo_id, MAX(measurement_date) AS last_date FROM measurements GROUP BY pseudo_id"
+ },
+ {
+  "id": "s07",
+  "family": "patients_with_visit_type",
+  "role": "step",
+  "variant": "step",
+  "view": "visits",
+  "question": "Find the patients with at least one visit of type 581476 (visit_concept_id).",
+  "result": "one row per patient, with column pseudo_id",
+  "reference_sql": "SELECT DISTINCT pseudo_id FROM visits WHERE visit_concept_id = 581476"
+ },
+ {
+  "id": "s08",
+  "family": "visits_of_type_per_patient",
+  "role": "step",
+  "variant": "step",
+  "view": "visits",
+  "question": "Count each patient's visits of type 9202 (visit_concept_id).",
+  "result": "one row per patient, with columns pseudo_id and n",
+  "reference_sql": "SELECT pseudo_id, COUNT(*) AS n FROM visits WHERE visit_concept_id = 9202 GROUP BY pseudo_id"
+ },
+ {
+  "id": "s09",
+  "family": "patients_born_between",
+  "role": "step",
+  "variant": "step",
+  "view": "persons",
+  "question": "Find the patients born from 1960 to 1979 (year_of_birth).",
+  "result": "one row per patient, with column pseudo_id",
+  "reference_sql": "SELECT pseudo_id FROM persons WHERE year_of_birth BETWEEN 1960 AND 1979"
+ },
+ {
+  "id": "s10",
+  "family": "birth_year_of_one_sex",
+  "role": "step",
+  "variant": "step",
+  "view": "persons",
+  "question": "Get the year_of_birth of every patient with gender_concept_id 8532.",
+  "result": "one row per patient, with columns pseudo_id and year_of_birth",
+  "reference_sql": "SELECT pseudo_id, year_of_birth FROM persons WHERE gender_concept_id = 8532"
+ }
+]

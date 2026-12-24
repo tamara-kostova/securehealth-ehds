@@ -110,7 +110,7 @@
   <text x="755" y="545" class="t">Final code runs here</text>
   <text x="755" y="568" class="b">Joins step1 and step2</text>
   <text x="755" y="589" class="b">Answer: one number (an aggregate)</text>
-  <text x="755" y="610" class="b">A result with a person identifier is refused</text>
+  <text x="755" y="610" class="b">An answer that lists patients is refused</text>
   <path d="M592,605 L738,605" class="lnp" marker-end="url(#ap)"/>
   <text x="665" y="597" class="lp" text-anchor="middle">final code</text>
 

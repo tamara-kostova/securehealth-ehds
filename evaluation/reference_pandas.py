@@ -285,7 +285,10 @@ FAMILIES = {
 
 
 def pandas_answer(item: dict, views: SimpleNamespace):
-    """The pandas answer to one question of questions.json or questions_multistep.json."""
+    """The pandas answer to one question of questions.json, questions_multistep.json or
+    questions_steps.json."""
+    if item["id"] in STEPS:
+        return STEPS[item["id"]](views)
     if item["id"] in MULTISTEP:
         return MULTISTEP[item["id"]](views)
     library, transfer = FAMILIES[item["family"]]
@@ -382,6 +385,29 @@ def _condition_on_day_of_emergency(v):
     days = set(zip(_emergency(v).pseudo_id, _emergency(v).visit_start_date))
     records = zip(v.conditions.pseudo_id, v.conditions.condition_start_date)
     return len({patient for patient, day in records if (patient, day) in days})
+
+
+def _per_patient(frame):
+    return frame.groupby("pseudo_id").size().rename("n").reset_index()
+
+
+# The steps that skills for supervised questions are built on (questions_steps.json).
+STEPS = {
+    "s01": lambda v: sorted(_ids(v.conditions, "condition_concept_id", 4281516)),
+    "s02": lambda v: v.conditions[v.conditions.condition_concept_id == 4059634]
+    .sort_values("condition_start_date")
+    .drop_duplicates("pseudo_id")[["pseudo_id", "condition_start_date"]],
+    "s03": lambda v: sorted(_ids(v.drugs, "drug_concept_id", 1115171)),
+    "s04": lambda v: _per_patient(v.drugs[v.drugs.drug_concept_id == 19080128]),
+    "s05": lambda v: sorted(_ids(v.measurements, "measurement_concept_id", 3012030)),
+    "s06": lambda v: v.measurements.sort_values("measurement_date").drop_duplicates(
+        "pseudo_id", keep="last"
+    )[["pseudo_id", "measurement_date"]],
+    "s07": lambda v: sorted(_ids(v.visits, "visit_concept_id", 581476)),
+    "s08": lambda v: _per_patient(v.visits[v.visits.visit_concept_id == 9202]),
+    "s09": lambda v: sorted(v.persons[v.persons.year_of_birth.isin(range(1960, 1980))].pseudo_id),
+    "s10": lambda v: v.persons[v.persons.gender_concept_id == 8532][["pseudo_id", "year_of_birth"]],
+}
 
 
 MULTISTEP = {

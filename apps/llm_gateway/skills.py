@@ -27,6 +27,7 @@ from sqlalchemy import text
 from shared.db import engine
 
 from .embeddings import cosine
+from .skill_safety import check_skill_code
 
 # "superseded": a refined version of the skill took its place. The row is kept for the
 # audit trail and is never offered again.
@@ -54,12 +55,15 @@ class Skill:
     # the refinement has proved itself and replaced it.
     parent_id: int | None = None
     superseded_by: int | None = None
+    # Written for a step of a supervised question, and returns patients. It is offered to
+    # such steps only, whose results stay in the SPE until later code aggregates them.
+    returns_patients: bool = False
 
 
 _COLUMNS = (
     "id, name, description, code, trigger_keywords, created_at, use_count, "
     "status, source_provider, embedding, success_count, failure_count, reviewed_by, "
-    "example_call, parent_id, superseded_by"
+    "example_call, parent_id, superseded_by, returns_patients"
 )
 
 
@@ -81,6 +85,7 @@ def _to_skill(row) -> Skill:
         example_call=row.example_call or "",
         parent_id=row.parent_id,
         superseded_by=row.superseded_by,
+        returns_patients=bool(row.returns_patients),
     )
 
 
@@ -245,6 +250,7 @@ def ensure_skills_table() -> None:
                 "example_call TEXT NOT NULL DEFAULT ''",
                 "parent_id INTEGER",
                 "superseded_by INTEGER",
+                "returns_patients BOOLEAN NOT NULL DEFAULT FALSE",
             ):
                 conn.execute(text(f"ALTER TABLE llm_skills ADD COLUMN IF NOT EXISTS {ddl}"))
     except Exception:
@@ -267,10 +273,11 @@ def store_skill(skill: Skill) -> Skill:
                     text("""
                         INSERT INTO llm_skills
                             (name, description, code, trigger_keywords,
-                             status, source_provider, embedding, example_call, parent_id)
+                             status, source_provider, embedding, example_call, parent_id,
+                             returns_patients)
                         VALUES (:name, :description, :code, :keywords,
                                 :status, :source_provider, :embedding, :example_call,
-                                :parent_id)
+                                :parent_id, :returns_patients)
                         ON CONFLICT (name) DO NOTHING
                         RETURNING id, created_at
                     """),
@@ -284,6 +291,7 @@ def store_skill(skill: Skill) -> Skill:
                         "embedding": skill.embedding,
                         "example_call": skill.example_call,
                         "parent_id": skill.parent_id,
+                        "returns_patients": skill.returns_patients,
                     },
                 ).fetchone()
                 if row:
@@ -352,8 +360,13 @@ def find_matching_skills(
     statuses: tuple[str, ...] = ("validated", "approved"),
     query_embedding: list[float] | None = None,
     min_similarity: float = 0.85,
+    for_step: bool = False,
 ) -> list[Skill]:
-    """Return up to `limit` reusable skills that match the query, best first."""
+    """Return up to `limit` reusable skills that match the query, best first.
+
+    Skills that return patients are left out unless the query is a step of a supervised
+    question (`for_step`).
+    """
     try:
         with engine.connect() as conn:
             rows = conn.execute(
@@ -362,7 +375,8 @@ def find_matching_skills(
             ).fetchall()
     except Exception:
         return []
-    return rank_skills([_to_skill(r) for r in rows], query, query_embedding, min_similarity, limit)
+    skills = [s for s in map(_to_skill, rows) if for_step or not s.returns_patients]
+    return rank_skills(skills, query, query_embedding, min_similarity, limit)
 
 
 def list_skills(status: str | None = None) -> list[Skill]:
@@ -420,31 +434,44 @@ def next_status_after_run(current: str, ok: bool) -> str:
     return current
 
 
-def record_outcome(skill_id: int, ok: bool, called: bool = True) -> Skill | None:
+def record_outcome(
+    skill_id: int, ok: bool, called: bool = True, returns_patients: bool | None = None
+) -> Skill | None:
     """Record that code using this skill ran (ok) or failed in an SPE.
 
     With `called` false, the code that ran never called the skill: the primary model was
     given it and wrote its own code. That says nothing about the skill, so nothing
     changes, whether the code worked or not.
+
+    `returns_patients` says whether the skill was seen to return patients (None: not
+    seen). True always sets the mark. False clears it only for a candidate, at its first
+    test, and only if the code also passes the check that every other skill passes. After
+    that a report can only narrow who is offered the skill.
     """
     skill = get_skill(skill_id)
     if skill is None or not called:
         return skill
     new_status = next_status_after_run(skill.status, ok)
+    marked = skill.returns_patients
+    if returns_patients:
+        marked = True
+    elif returns_patients is False and skill.status == "candidate":
+        marked = marked and bool(check_skill_code(skill.code))
     counter = "success_count" if ok else "failure_count"
     try:
         with engine.begin() as conn:
             conn.execute(
                 text(
-                    f"UPDATE llm_skills SET {counter} = {counter} + 1, status = :status "
-                    "WHERE id = :id"
+                    f"UPDATE llm_skills SET {counter} = {counter} + 1, status = :status, "
+                    "returns_patients = :patients WHERE id = :id"
                 ),
-                {"status": new_status, "id": skill_id},
+                {"status": new_status, "id": skill_id, "patients": marked},
             )
     except Exception:
         return None
     promoted = skill.status == "candidate" and new_status == "validated"
     skill.status = new_status
+    skill.returns_patients = marked
     if ok:
         skill.success_count += 1
     else:
