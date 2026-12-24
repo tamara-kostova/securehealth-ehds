@@ -16,7 +16,12 @@ from shared.audit import log_event
 from .config import settings
 from .embeddings import embed
 from .error_scrub import known_words, scrub_error
-from .providers import LLMResponse, get_provider, get_skill_synth_provider
+from .providers import (
+    LLMResponse,
+    get_provider,
+    get_skill_synth_provider,
+    get_supervisor_provider,
+)
 from .skill_safety import check_skill_code, is_safe_example_call
 from .skills import (
     STATUSES,
@@ -32,6 +37,7 @@ from .skills import (
     review_skill,
     store_skill,
 )
+from .supervisor import COMBINE_SYSTEM, PLAN_SYSTEM, describe_steps, parse_plan
 from .tools import TOOL_DEFINITIONS, _extract_concept_ids, execute_tool
 
 app = FastAPI(title="LLM Gateway", version="0.1.0")
@@ -146,6 +152,47 @@ class SPEChatRequest(BaseModel):
     # Set by the notebook helper when the reply ignored the skill it was given: ask the
     # primary LLM again, only for code that calls this skill.
     must_call_skill_id: int | None = None
+    # Set by `run_assistant(..., supervise=True)` for one step of a supervised question.
+    # The step's result may list patients: it stays in the SPE and only the supervisor's
+    # combining code, which must aggregate, produces the answer.
+    intermediate_step: bool = False
+
+
+class PlanRequest(BaseModel):
+    question: str
+    permit_id: str
+    available_views: list[str]
+    view_schemas: dict[str, list[str]] = {}
+    user_id: str = "anonymous"
+
+
+class PlanResponse(BaseModel):
+    # Empty when the plan was unusable; the caller then asks the copilot as usual.
+    steps: list[dict] = []
+    combine: str = ""
+    provider: str = ""
+    service_error: str | None = None
+
+
+class CombineStep(BaseModel):
+    name: str
+    view: str = ""
+    task: str = ""
+    code: str = ""
+    # What the variable holds ("DataFrame", "int", ...) and, for a table, its columns.
+    kind: str = ""
+    columns: list[str] = []
+
+
+class CombineRequest(BaseModel):
+    question: str
+    permit_id: str
+    view_schemas: dict[str, list[str]] = {}
+    steps: list[CombineStep]
+    combine: str = ""
+    user_id: str = "anonymous"
+    previous_code: str | None = None
+    execution_error: str | None = None
 
 
 class ChatResponse(BaseModel):
@@ -614,6 +661,114 @@ def _ask_to_call(skill: Skill, context_block: str, req: SPEChatRequest) -> ChatR
     )
 
 
+_STEP_NOTE = """
+
+This request is ONE STEP of a larger analysis planned by a supervisor. Do only this step
+and assign its result to the variable named in the request. For this step only, the result
+may have one row per patient (with pseudo_id): it stays inside the environment, and a later
+step aggregates it."""
+
+
+def _screen(user_id: str, permit_id: str, *parts: str | None) -> None:
+    """Refuse a request whose text looks like it carries a patient identifier."""
+    if _check_messages_for_pii([{"content": part or ""} for part in parts]):
+        log_event(
+            "llm.pii_rejected",
+            actor=user_id,
+            resource_id=permit_id,
+            details={"snippet": (parts[0] or "")[:80]},
+        )
+        raise HTTPException(
+            400, "Message contains what appears to be a patient identifier. Refused."
+        )
+
+
+def _schema_text(view_schemas: dict[str, list[str]]) -> str:
+    return "\n".join(f"  {view}: {', '.join(cols)}" for view, cols in view_schemas.items())
+
+
+def _call_supervisor(prompt: str, system: str) -> LLMResponse:
+    try:
+        return get_supervisor_provider().chat(
+            messages=[{"role": "user", "content": prompt}], system=system
+        )
+    except Exception as exc:
+        raise SkillServiceError(str(exc)[:200]) from exc
+
+
+@app.post("/chat/spe/plan", response_model=PlanResponse)
+def chat_spe_plan(req: PlanRequest):
+    """Supervisor, first call: split a question into at most three one-view steps.
+
+    The supervisor sees the question and the view and column names only. An unusable
+    plan comes back with no steps, and the caller asks the copilot as usual.
+    """
+    _screen(req.user_id, req.permit_id, req.question)
+    schemas = {v: req.view_schemas.get(v, []) for v in req.available_views}
+    prompt = f"Views and their columns:\n{_schema_text(schemas)}\n\nQuestion: {req.question}"
+    provider = settings.supervisor_provider or settings.skill_synth_provider
+    try:
+        response = _call_supervisor(prompt, PLAN_SYSTEM)
+    except SkillServiceError as exc:
+        return PlanResponse(provider=provider, service_error=str(exc))
+    parsed = parse_plan(response.content, schemas)
+    steps, combine = parsed if parsed else ([], "")
+    log_event(
+        "llm.supervisor_plan",
+        actor=req.user_id,
+        resource_id=req.permit_id,
+        details={
+            "provider": provider,
+            "usable": parsed is not None,
+            "steps": len(steps),
+            "views": [s["view"] for s in steps],
+        },
+    )
+    return PlanResponse(steps=steps, combine=combine, provider=provider)
+
+
+@app.post("/chat/spe/combine", response_model=ChatResponse)
+def chat_spe_combine(req: CombineRequest):
+    """Supervisor, last call: write the code that combines the steps' variables.
+
+    It is told what each step variable holds and its column names, never its values,
+    and gets the masked error of its own earlier attempt when that failed.
+    """
+    _screen(req.user_id, req.permit_id, req.question, req.execution_error, req.previous_code)
+    known = known_words(
+        req.question,
+        req.combine,
+        req.previous_code,
+        *req.view_schemas,
+        *(col for cols in req.view_schemas.values() for col in cols),
+        *(f"{s.task}\n{s.code}" for s in req.steps),
+    )
+    error = scrub_error(req.execution_error, known) if req.execution_error else None
+    prompt = (
+        f"Views and their columns:\n{_schema_text(req.view_schemas)}\n\n"
+        f"Question: {req.question}\n\n"
+        f"Steps that ran:\n{describe_steps([s.model_dump() for s in req.steps], known)}\n\n"
+        f"How the plan meant to combine them: {req.combine or 'not given'}"
+    )
+    if error:
+        prompt += (
+            f"\n\nYour previous code failed.\nPrevious code:\n```python\n"
+            f"{req.previous_code or ''}\n```\nError:\n{error}\nWrite corrected code."
+        )
+    provider = settings.supervisor_provider or settings.skill_synth_provider
+    try:
+        response = _call_supervisor(prompt, COMBINE_SYSTEM)
+    except SkillServiceError as exc:
+        return ChatResponse(reply="", provider=provider, skill_service_error=str(exc))
+    log_event(
+        "llm.supervisor_combine",
+        actor=req.user_id,
+        resource_id=req.permit_id,
+        details={"provider": provider, "steps": len(req.steps), "retry": bool(error)},
+    )
+    return ChatResponse(reply=response.content or "", provider=provider)
+
+
 @app.post("/chat/spe", response_model=ChatResponse)
 def chat_spe(req: SPEChatRequest):
     """Mode B — in-SPE coding assistant. Generates Python/SQL for permitted views only.
@@ -680,6 +835,8 @@ def chat_spe(req: SPEChatRequest):
         user_content += f"Error:\n{req.execution_error}\nWrite corrected, complete code."
 
     def _answer(system: str) -> str:
+        if req.intermediate_step:
+            system += _STEP_NOTE
         return _run_tool_loop(
             messages=[{"role": "user", "content": user_content}],
             system=system,

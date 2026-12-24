@@ -15,6 +15,10 @@ class Settings(BaseSettings):
     # When true, a stored skill is revised by the synthesis model when code that used it
     # fails, and the revision takes the skill's place once it has run successfully.
     skill_refine: bool = True
+    # Model that plans and combines supervised questions (`supervise` in spe_startup).
+    # Unset: the skill-synthesis model. It sees view and column names and the code the
+    # small model wrote, never rows.
+    supervisor_provider: Literal["anthropic", "openai", "ollama"] | None = None
     # Embeddings for skill retrieval ("none" = keyword overlap only)
     embedding_provider: Literal["none", "ollama", "openai"] = "none"
     ollama_embedding_model: str = "nomic-embed-text"
