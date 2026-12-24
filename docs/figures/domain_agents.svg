@@ -67,11 +67,12 @@
   <rect x="170" y="305" width="420" height="155" rx="8" fill="#e8f0fb" stroke="#3b6db3" stroke-width="1.6"/>
   <text x="185" y="330" class="t">2. One agent per step, chosen by its view</text>
   <text x="575" y="329" class="tag" text-anchor="end" fill="#3b6db3">NEW</text>
-  <text x="185" y="353" class="b">Agents: condition, drug, measurement, visit, person</text>
-  <text x="185" y="374" class="b">Own context: its view, its step, earlier step names</text>
-  <text x="185" y="395" class="b">MCP list_skills: names of its domain's skills</text>
-  <text x="185" y="416" class="b">MCP load_skill: the code of the one it wants</text>
-  <text x="185" y="443" class="s">Writes code that calls the skill, or its own; one retry (local model)</text>
+  <text x="185" y="352" class="b">Agents: condition, drug, measurement, visit, person</text>
+  <text x="185" y="371" class="b">Own context: its view, its step, earlier step names</text>
+  <text x="185" y="390" class="b">MCP list_skills: skills for its view, and what each returns</text>
+  <text x="185" y="409" class="b">MCP load_skill: the code of the one it wants</text>
+  <text x="185" y="428" class="b">A step's skill may return a patient list, which stays in the SPE</text>
+  <text x="185" y="449" class="s">Writes code that calls the skill, or its own; one retry (local model)</text>
 
   <!-- Steps run here -->
   <rect x="740" y="305" width="410" height="155" rx="8" fill="#fff" stroke="#c98a00" stroke-width="1.6"/>
