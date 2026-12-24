@@ -94,5 +94,205 @@
     "variant": "multistep",
     "question": "How many men (gender_concept_id 8507) have more drug exposure records than condition records?",
     "reference_sql": "SELECT COUNT(*) AS n FROM persons p LEFT JOIN (SELECT pseudo_id, COUNT(*) AS d FROM drugs GROUP BY 1) dr USING (pseudo_id) LEFT JOIN (SELECT pseudo_id, COUNT(*) AS c FROM conditions GROUP BY 1) co USING (pseudo_id) WHERE p.gender_concept_id = 8507 AND COALESCE(dr.d, 0) > COALESCE(co.c, 0)"
+  },
+  {
+    "id": "m13",
+    "family": "birth_year_by_sex_with_condition",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "For the patients with condition 4251306, what is the average year_of_birth per sex (gender_concept_id)?",
+    "reference_sql": "SELECT gender_concept_id, AVG(year_of_birth) AS mean_year FROM persons WHERE pseudo_id IN (SELECT pseudo_id FROM conditions WHERE condition_concept_id = 4251306) GROUP BY 1"
+  },
+  {
+    "id": "m14",
+    "family": "condition_and_measurement",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "How many patients have condition 40481087 and also at least one record of measurement 3000963?",
+    "reference_sql": "SELECT COUNT(*) AS n FROM (SELECT pseudo_id FROM conditions WHERE condition_concept_id = 40481087 INTERSECT SELECT pseudo_id FROM measurements WHERE measurement_concept_id = 3000963) t"
+  },
+  {
+    "id": "m15",
+    "family": "drug_without_inpatient",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "How many patients exposed to drug 1127433 never had an inpatient visit (visit_concept_id 9201)?",
+    "reference_sql": "SELECT COUNT(*) AS n FROM (SELECT pseudo_id FROM drugs WHERE drug_concept_id = 1127433 EXCEPT SELECT pseudo_id FROM visits WHERE visit_concept_id = 9201) t"
+  },
+  {
+    "id": "m16",
+    "family": "drug_records_of_inpatients",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "Among patients with a drug exposure who had at least one inpatient visit (visit_concept_id 9201), what is the average number of drug exposure records per patient?",
+    "reference_sql": "SELECT AVG(n) AS mean_records FROM (SELECT COUNT(*) AS n FROM drugs WHERE pseudo_id IN (SELECT pseudo_id FROM visits WHERE visit_concept_id = 9201) GROUP BY pseudo_id) t"
+  },
+  {
+    "id": "m17",
+    "family": "visits_of_patients_with_condition",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "What is the average number of visits per patient among patients with condition 4251306?",
+    "reference_sql": "SELECT AVG(n) AS mean_visits FROM (SELECT COUNT(*) AS n FROM visits WHERE pseudo_id IN (SELECT pseudo_id FROM conditions WHERE condition_concept_id = 4251306) GROUP BY pseudo_id) t"
+  },
+  {
+    "id": "m18",
+    "family": "two_conditions_and_emergency",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "How many patients have both condition 40481087 and condition 4251306 and also had at least one emergency visit (visit_concept_id 9203)?",
+    "reference_sql": "SELECT COUNT(*) AS n FROM (SELECT pseudo_id FROM conditions WHERE condition_concept_id = 40481087 INTERSECT SELECT pseudo_id FROM conditions WHERE condition_concept_id = 4251306 INTERSECT SELECT pseudo_id FROM visits WHERE visit_concept_id = 9203) t"
+  },
+  {
+    "id": "m19",
+    "family": "nursing_visits_by_sex",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "How many patients of each sex (gender_concept_id) had at least one visit of type 42898160 (visit_concept_id)?",
+    "reference_sql": "SELECT gender_concept_id, COUNT(*) AS n FROM persons WHERE pseudo_id IN (SELECT pseudo_id FROM visits WHERE visit_concept_id = 42898160) GROUP BY 1"
+  },
+  {
+    "id": "m20",
+    "family": "drug_after_first_condition",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "How many patients had their first exposure to drug 1127433 on or after the date of their first record of condition 40481087?",
+    "reference_sql": "SELECT COUNT(*) AS n FROM (SELECT pseudo_id, MIN(condition_start_date) AS c FROM conditions WHERE condition_concept_id = 40481087 GROUP BY 1) a JOIN (SELECT pseudo_id, MIN(drug_exposure_start_date) AS d FROM drugs WHERE drug_concept_id = 1127433 GROUP BY 1) b USING (pseudo_id) WHERE d >= c"
+  },
+  {
+    "id": "m21",
+    "family": "days_emergency_to_inpatient",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "For patients with both an emergency visit (visit_concept_id 9203) and an inpatient visit (visit_concept_id 9201), what is the average number of days from their first emergency visit to their first inpatient visit (negative when the inpatient visit came first)?",
+    "reference_sql": "SELECT AVG(i - e) AS mean_days FROM (SELECT pseudo_id, MIN(visit_start_date) AS e FROM visits WHERE visit_concept_id = 9203 GROUP BY 1) a JOIN (SELECT pseudo_id, MIN(visit_start_date) AS i FROM visits WHERE visit_concept_id = 9201 GROUP BY 1) b USING (pseudo_id)"
+  },
+  {
+    "id": "m22",
+    "family": "share_measured",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "What share of all patients in the persons view have at least one measurement record? Give a fraction between 0 and 1.",
+    "reference_sql": "SELECT (SELECT COUNT(DISTINCT pseudo_id) FROM measurements)::numeric / (SELECT COUNT(*) FROM persons) AS share"
+  },
+  {
+    "id": "m23",
+    "family": "share_inpatient_by_sex",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "For each sex (gender_concept_id), what share of the patients had at least one inpatient visit (visit_concept_id 9201)? Give fractions between 0 and 1.",
+    "reference_sql": "SELECT gender_concept_id, AVG(CASE WHEN pseudo_id IN (SELECT pseudo_id FROM visits WHERE visit_concept_id = 9201) THEN 1.0 ELSE 0.0 END) AS share FROM persons GROUP BY 1"
+  },
+  {
+    "id": "m24",
+    "family": "older_patients_with_many_drugs",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "How many patients born before 1950 have at least 10 drug exposure records?",
+    "reference_sql": "SELECT COUNT(*) AS n FROM persons WHERE year_of_birth < 1950 AND pseudo_id IN (SELECT pseudo_id FROM drugs GROUP BY 1 HAVING COUNT(*) >= 10)"
+  },
+  {
+    "id": "m25",
+    "family": "in_three_views",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "How many patients have at least one condition record, at least one drug exposure and at least one measurement record?",
+    "reference_sql": "SELECT COUNT(*) AS n FROM (SELECT pseudo_id FROM conditions INTERSECT SELECT pseudo_id FROM drugs INTERSECT SELECT pseudo_id FROM measurements) t"
+  },
+  {
+    "id": "m26",
+    "family": "measured_without_inpatient",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "How many patients have a measurement record but never had an inpatient visit (visit_concept_id 9201)?",
+    "reference_sql": "SELECT COUNT(*) AS n FROM (SELECT pseudo_id FROM measurements EXCEPT SELECT pseudo_id FROM visits WHERE visit_concept_id = 9201) t"
+  },
+  {
+    "id": "m27",
+    "family": "age_at_first_drug_by_sex",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "What is the average age at the first drug exposure per sex (gender_concept_id), taking age as the year of that exposure minus year_of_birth?",
+    "reference_sql": "SELECT gender_concept_id, AVG(EXTRACT(YEAR FROM first_date) - year_of_birth) AS mean_age FROM persons JOIN (SELECT pseudo_id, MIN(drug_exposure_start_date) AS first_date FROM drugs GROUP BY 1) f USING (pseudo_id) GROUP BY 1"
+  },
+  {
+    "id": "m28",
+    "family": "first_inpatient_year_with_condition",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "For the patients with condition 4251306, count how many had their first inpatient visit (visit_concept_id 9201) in each year.",
+    "reference_sql": "SELECT EXTRACT(YEAR FROM first_date) AS year, COUNT(*) AS n FROM (SELECT MIN(visit_start_date) AS first_date FROM visits WHERE visit_concept_id = 9201 AND pseudo_id IN (SELECT pseudo_id FROM conditions WHERE condition_concept_id = 4251306) GROUP BY pseudo_id) t GROUP BY 1"
+  },
+  {
+    "id": "m29",
+    "family": "top_conditions_of_inpatients",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "Among patients who had at least one inpatient visit (visit_concept_id 9201), which 5 condition concept IDs affect the most distinct patients, and how many patients does each affect?",
+    "reference_sql": "SELECT condition_concept_id, n FROM (SELECT condition_concept_id, COUNT(DISTINCT pseudo_id) AS n, RANK() OVER (ORDER BY COUNT(DISTINCT pseudo_id) DESC) AS r FROM conditions WHERE pseudo_id IN (SELECT pseudo_id FROM visits WHERE visit_concept_id = 9201) GROUP BY 1) t WHERE r <= 5",
+    "top_n": {
+      "n": 5,
+      "by": "n"
+    }
+  },
+  {
+    "id": "m30",
+    "family": "top_drugs_with_condition",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "Among patients with condition 40481087, which 5 drug concept IDs were received by the most distinct patients, and by how many patients each?",
+    "reference_sql": "SELECT drug_concept_id, n FROM (SELECT drug_concept_id, COUNT(DISTINCT pseudo_id) AS n, RANK() OVER (ORDER BY COUNT(DISTINCT pseudo_id) DESC) AS r FROM drugs WHERE pseudo_id IN (SELECT pseudo_id FROM conditions WHERE condition_concept_id = 40481087) GROUP BY 1) t WHERE r <= 5",
+    "top_n": {
+      "n": 5,
+      "by": "n"
+    }
+  },
+  {
+    "id": "m31",
+    "family": "median_conditions_of_emergency_patients",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "What is the median number of condition records per patient among patients with a condition record who had at least one emergency visit (visit_concept_id 9203)?",
+    "reference_sql": "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY n) AS median_records FROM (SELECT COUNT(*) AS n FROM conditions WHERE pseudo_id IN (SELECT pseudo_id FROM visits WHERE visit_concept_id = 9203) GROUP BY pseudo_id) t"
+  },
+  {
+    "id": "m32",
+    "family": "many_drugs_and_conditions",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "How many patients have at least 5 distinct drug concepts and at least 10 distinct condition concepts?",
+    "reference_sql": "SELECT COUNT(*) AS n FROM (SELECT pseudo_id FROM drugs GROUP BY 1 HAVING COUNT(DISTINCT drug_concept_id) >= 5 INTERSECT SELECT pseudo_id FROM conditions GROUP BY 1 HAVING COUNT(DISTINCT condition_concept_id) >= 10) t"
+  },
+  {
+    "id": "m33",
+    "family": "difference_in_condition_records",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "By how much does the average number of condition records per patient differ between patients with at least one inpatient visit (visit_concept_id 9201) and patients without one? Take the average with minus the average without, among patients with a condition record.",
+    "reference_sql": "SELECT AVG(n) FILTER (WHERE pseudo_id IN (SELECT pseudo_id FROM visits WHERE visit_concept_id = 9201)) - AVG(n) FILTER (WHERE pseudo_id NOT IN (SELECT pseudo_id FROM visits WHERE visit_concept_id = 9201)) AS difference FROM (SELECT pseudo_id, COUNT(*) AS n FROM conditions GROUP BY 1) t"
+  },
+  {
+    "id": "m34",
+    "family": "younger_men_with_drug",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "How many men (gender_concept_id 8507) born in 1970 or later were exposed to drug 1713671?",
+    "reference_sql": "SELECT COUNT(*) AS n FROM persons WHERE gender_concept_id = 8507 AND year_of_birth >= 1970 AND pseudo_id IN (SELECT pseudo_id FROM drugs WHERE drug_concept_id = 1713671)"
+  },
+  {
+    "id": "m35",
+    "family": "measured_in_year_of_first_inpatient",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "How many patients have a measurement record in the same calendar year as their first inpatient visit (visit_concept_id 9201)?",
+    "reference_sql": "SELECT COUNT(DISTINCT f.pseudo_id) AS n FROM (SELECT pseudo_id, MIN(visit_start_date) AS first_date FROM visits WHERE visit_concept_id = 9201 GROUP BY 1) f JOIN measurements m USING (pseudo_id) WHERE EXTRACT(YEAR FROM m.measurement_date) = EXTRACT(YEAR FROM f.first_date)"
+  },
+  {
+    "id": "m36",
+    "family": "condition_on_day_of_emergency",
+    "role": "heldout",
+    "variant": "multistep",
+    "question": "How many patients have a condition record that started on the same date as one of their emergency visits (visit_concept_id 9203)?",
+    "reference_sql": "SELECT COUNT(DISTINCT c.pseudo_id) AS n FROM conditions c JOIN visits v ON v.pseudo_id = c.pseudo_id AND v.visit_start_date = c.condition_start_date WHERE v.visit_concept_id = 9203"
   }
 ]

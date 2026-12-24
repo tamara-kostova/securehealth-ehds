@@ -1,15 +1,20 @@
 """
-LLM provider abstraction. All three providers share the same interface so
+LLM provider abstraction. All providers share the same interface so
 the rest of the gateway never needs to know which one is active.
 
-Ollama uses OpenAI's client pointed at localhost — no extra SDK needed.
+A local model (Ollama, vLLM or any other server with an OpenAI-compatible API) uses
+OpenAI's client pointed at that server, so no extra SDK is needed. The worker and the
+supervisor can be different models, on different servers.
 """
 
 import functools
+import json
+import re
 from abc import ABC, abstractmethod
 from typing import Any
 
 from .config import settings
+from .model_calls import ContextLimitError
 
 
 class Message(dict):
@@ -17,9 +22,14 @@ class Message(dict):
 
 
 class LLMResponse:
-    def __init__(self, content: str, tool_calls: list[dict] | None = None):
+    def __init__(
+        self, content: str, tool_calls: list[dict] | None = None, usage: dict | None = None
+    ):
         self.content = content
         self.tool_calls = tool_calls or []
+        # prompt_tokens and completion_tokens as the server counted them, and whether
+        # the reply was cut off at the token limit.
+        self.usage = usage or {}
 
 
 class LLMProvider(ABC):
@@ -29,6 +39,7 @@ class LLMProvider(ABC):
         messages: list[dict],
         tools: list[dict] | None = None,
         system: str | None = None,
+        json_reply: bool = False,
     ) -> LLMResponse: ...
 
     @property
@@ -53,6 +64,7 @@ class AnthropicProvider(LLMProvider):
         messages: list[dict],
         tools: list[dict] | None = None,
         system: str | None = None,
+        json_reply: bool = False,
     ) -> LLMResponse:
         kwargs: dict[str, Any] = {
             "model": self.model,
@@ -80,16 +92,21 @@ class AnthropicProvider(LLMProvider):
                     }
                 )
 
-        return LLMResponse(content=content_text, tool_calls=tool_calls)
+        usage = {
+            "prompt_tokens": response.usage.input_tokens,
+            "completion_tokens": response.usage.output_tokens,
+            "cut_off": response.stop_reason == "max_tokens",
+        }
+        return LLMResponse(content=content_text, tool_calls=tool_calls, usage=usage)
 
 
 class _OpenAICompatibleProvider(LLMProvider):
-    """Shared implementation for OpenAI and Ollama (same client, different base_url)."""
+    """Shared implementation for OpenAI and local servers (same client, other base_url)."""
 
     def __init__(self, api_key: str, base_url: str | None, model: str):
         from openai import OpenAI
 
-        self._client = OpenAI(api_key=api_key or "ollama", base_url=base_url)
+        self._client = OpenAI(api_key=api_key or "none", base_url=base_url)
         self._model = model
         # Request parameters a subclass adds to every call (for example temperature).
         self._extra_params: dict[str, Any] = {}
@@ -103,9 +120,8 @@ class _OpenAICompatibleProvider(LLMProvider):
         messages: list[dict],
         tools: list[dict] | None = None,
         system: str | None = None,
+        json_reply: bool = False,
     ) -> LLMResponse:
-        import json as _json
-
         all_messages = []
         if system:
             all_messages.append({"role": "system", "content": system})
@@ -127,11 +143,15 @@ class _OpenAICompatibleProvider(LLMProvider):
                     {
                         "id": tc.id,
                         "name": tc.function.name,
-                        "input": _json.loads(tc.function.arguments),
+                        "input": _tool_arguments(tc.function.arguments),
                     }
                 )
 
-        return LLMResponse(content=choice.content or "", tool_calls=tool_calls)
+        usage = {"cut_off": response.choices[0].finish_reason == "length"}
+        if response.usage:
+            usage["prompt_tokens"] = response.usage.prompt_tokens
+            usage["completion_tokens"] = response.usage.completion_tokens
+        return LLMResponse(content=choice.content or "", tool_calls=tool_calls, usage=usage)
 
 
 class OpenAIProvider(_OpenAICompatibleProvider):
@@ -145,62 +165,141 @@ class OpenAIProvider(_OpenAICompatibleProvider):
         )
 
 
-class OllamaProvider(_OpenAICompatibleProvider):
-    def __init__(self):
+# Thinking that a server left in the reply because it has no reasoning parser: the
+# Qwen form, and the Gemma form.
+_THINKING = re.compile(r"<think>.*?</think>|<\|channel>thought.*?<channel\|>", re.DOTALL)
+
+
+def local_endpoint(supervisor: bool = False) -> dict:
+    """Address, key, model and extra request fields of the worker or the supervisor."""
+    worker = {
+        "base_url": settings.local_base_url or settings.ollama_base_url,
+        "api_key": settings.local_api_key,
+        "model": settings.local_model or settings.ollama_model,
+        "extra_body": settings.local_extra_body,
+    }
+    if not supervisor:
+        return worker
+    model = settings.supervisor_model or worker["model"]
+    # A key belongs to one server, and extra fields to one model: neither is passed on
+    # to a different one.
+    own_key = "" if settings.supervisor_base_url else worker["api_key"]
+    own_body = worker["extra_body"] if model == worker["model"] else {}
+    return {
+        "base_url": settings.supervisor_base_url or worker["base_url"],
+        "api_key": settings.supervisor_api_key or own_key,
+        "model": model,
+        "extra_body": settings.supervisor_extra_body or own_body,
+    }
+
+
+class LocalProvider(_OpenAICompatibleProvider):
+    def __init__(self, supervisor: bool = False):
+        endpoint = local_endpoint(supervisor)
+        base_url = endpoint["base_url"].rstrip("/")
         super().__init__(
-            api_key="ollama",
-            base_url=f"{settings.ollama_base_url}/v1",
-            model=settings.ollama_model,
+            api_key=endpoint["api_key"],
+            base_url=base_url if base_url.endswith("/v1") else f"{base_url}/v1",
+            model=endpoint["model"],
         )
         if settings.llm_temperature is not None:
             self._extra_params["temperature"] = settings.llm_temperature
         if settings.llm_max_tokens is not None:
             self._extra_params["max_tokens"] = settings.llm_max_tokens
+        if endpoint["extra_body"]:
+            self._extra_params["extra_body"] = endpoint["extra_body"]
+
+    def chat(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        system: str | None = None,
+        json_reply: bool = False,
+    ) -> LLMResponse:
+        # A small model asked for JSON may talk around it, or think until the limit is
+        # reached. The server's JSON mode holds it to the object.
+        if json_reply:
+            self._extra_params["response_format"] = {"type": "json_object"}
+        try:
+            response = super().chat(messages, tools, system)
+        finally:
+            self._extra_params.pop("response_format", None)
+        limit = settings.llm_context_limit
+        used = response.usage.get("prompt_tokens", 0) + response.usage.get("completion_tokens", 0)
+        if limit is not None and used > limit:
+            raise ContextLimitError(
+                f"the request needs {used} tokens and the limit is {limit}", response.usage
+            )
+        response.content = _THINKING.sub("", response.content).strip()
+        return response
+
+
+def _provider(name: str, supervisor: bool = False) -> LLMProvider:
+    match name:
+        case "anthropic":
+            return AnthropicProvider()
+        case "openai":
+            return OpenAIProvider()
+        case "ollama" | "local":
+            return LocalProvider(supervisor)
+        case _:
+            raise ValueError(f"Unknown LLM provider: {name!r}")
 
 
 @functools.lru_cache(maxsize=1)
 def get_provider() -> LLMProvider:
-    match settings.llm_provider:
-        case "anthropic":
-            return AnthropicProvider()
-        case "openai":
-            return OpenAIProvider()
-        case "ollama":
-            return OllamaProvider()
-        case _:
-            raise ValueError(f"Unknown LLM_PROVIDER: {settings.llm_provider!r}")
+    """Return the primary model: the ordinary copilot and the domain agents."""
+    return _provider(settings.llm_provider)
 
 
 def get_skill_synth_provider() -> LLMProvider:
-    """Return the capable LLM used for skill synthesis (not cached; called only on failure paths)."""
-    match settings.skill_synth_provider:
-        case "anthropic":
-            return AnthropicProvider()
-        case "openai":
-            return OpenAIProvider()
-        case "ollama":
-            return OllamaProvider()
-        case _:
-            return get_provider()
+    """Return the capable LLM used for skill synthesis (not cached; called only on failure
+    paths). When it is local, it is the supervisor's model."""
+    return _provider(settings.skill_synth_provider, supervisor=True)
 
 
 def get_supervisor_provider() -> LLMProvider:
     """Return the model that plans and combines supervised questions."""
-    match settings.supervisor_provider or settings.skill_synth_provider:
-        case "anthropic":
-            return AnthropicProvider()
-        case "openai":
-            return OpenAIProvider()
-        case "ollama":
-            return OllamaProvider()
-        case _:
-            return get_provider()
+    return _provider(settings.supervisor_provider or settings.skill_synth_provider, supervisor=True)
+
+
+def model_setup() -> dict:
+    """Which model has which role, and the limits they run under (no address, no key)."""
+
+    def describe(name: str, supervisor: bool) -> dict:
+        if name == "anthropic":
+            return {"provider": name, "model": settings.anthropic_model}
+        if name == "openai":
+            return {"provider": name, "model": settings.openai_model}
+        endpoint = local_endpoint(supervisor)
+        return {
+            "provider": name,
+            "model": endpoint["model"],
+            "extra_body": endpoint["extra_body"],
+        }
+
+    return {
+        "worker": describe(settings.llm_provider, False),
+        "supervisor": describe(settings.supervisor_provider or settings.skill_synth_provider, True),
+        "synthesis": describe(settings.skill_synth_provider, True),
+        "context_limit": settings.llm_context_limit,
+        "max_tokens": settings.llm_max_tokens,
+        "temperature": settings.llm_temperature,
+    }
+
+
+def _tool_arguments(raw: str | None) -> dict:
+    """The arguments of a tool call. Small models sometimes write invalid JSON; the tool
+    then gets no arguments and says what is missing, so the model can try again."""
+    try:
+        arguments = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        return {}
+    return arguments if isinstance(arguments, dict) else {}
 
 
 def _to_openai_messages(messages: list[dict]) -> list[dict]:
     """Convert internal tool-call format to OpenAI wire format for conversation history."""
-    import json
-
     result = []
     for msg in messages:
         if msg.get("role") == "assistant" and msg.get("tool_calls"):

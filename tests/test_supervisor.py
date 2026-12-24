@@ -44,6 +44,15 @@ def test_a_plan_inside_fences_or_text_is_found():
     assert parse_plan(raw, SCHEMAS) is not None
 
 
+def test_the_last_usable_plan_counts_when_the_model_corrects_itself():
+    first = _plan(_step(1), combine="cannot be combined")
+    second = _plan(_step(1), _step(2, "visits", "inpatient"))
+    raw = f"{FENCE}json\n{first}\n{FENCE}\nBetter:\n{FENCE}json\n{second}\n{FENCE}"
+    assert len(parse_plan(raw, SCHEMAS)[0]) == 2
+    # An unusable correction does not discard the usable plan before it.
+    assert len(parse_plan(second + _plan(), SCHEMAS)[0]) == 2
+
+
 @pytest.mark.parametrize(
     "raw",
     [
@@ -409,7 +418,7 @@ def test_the_multistep_questions_have_both_references():
     from evaluation.reference_pandas import MULTISTEP
 
     questions = json.loads(Path("evaluation/questions_multistep.json").read_text())
-    assert len(questions) == 12 and {q["id"] for q in questions} == set(MULTISTEP)
+    assert len(questions) == 36 and {q["id"] for q in questions} == set(MULTISTEP)
     assert all(q["role"] == "heldout" and q["variant"] == "multistep" for q in questions)
     assert all(q["reference_sql"].lstrip().upper().startswith("SELECT") for q in questions)
 
@@ -443,3 +452,20 @@ def test_column_names_not_known_from_the_code_or_views_are_hidden_from_a_step(sp
         ],
     )
     assert "with columns year, <column>, <column>, pseudo_id" in question
+
+
+@pytest.mark.parametrize(
+    "kind, columns, expected",
+    [
+        ("list", [], "isin(step1)]"),
+        ("DataFrame", ["pseudo_id"], "df.merge(step1, on='pseudo_id')"),
+        ("int", [], "in pandas. Never"),
+    ],
+)
+def test_the_example_in_a_step_fits_the_type_of_the_earlier_result(kind, columns, expected):
+    import spe_startup
+
+    step = {"name": "step2", "view": "visits", "task": "t"}
+    earlier = [{"name": "step1", "kind": kind, "columns": columns, "code": "pseudo_id"}]
+    question = spe_startup._step_question(step, earlier)
+    assert expected in question and "step1['pseudo_id']" not in question

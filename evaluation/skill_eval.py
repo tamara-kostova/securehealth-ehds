@@ -24,6 +24,10 @@ question and not only whether it is found again for the same one.
     refine_feedback  as refine, and when an answer runs but is wrong the copilot is told
                      so once. The evaluation knows this from the reference answer; in a
                      real SPE it would have to come from the researcher.
+    supervised_mcp   as supervised, but each step is done by the agent of its data domain,
+                     which sees that domain's view only and looks its skills up through
+                     MCP. Comparing it with reuse shows what the split into agents is
+                     worth, and `cost` in the summary what it does to the context size.
     supervised       held-out questions, from the saved library, stored skills only: a
                      stronger model splits each question into steps, the copilot does
                      each step, and the stronger model combines them (run_supervised in
@@ -62,6 +66,7 @@ import math
 import os
 import resource
 import signal
+import time
 from pathlib import Path
 
 LIBRARY, HELDOUT = "library", "heldout"
@@ -86,6 +91,14 @@ ARM_SETTINGS = {
         "synthesize": False,
         "supervise": True,
     },
+    "supervised_mcp": {
+        "roles": (HELDOUT,),
+        "use_skills": True,
+        "refine": False,
+        "synthesize": False,
+        "supervise": True,
+        "domain_agents": True,
+    },
     "supervised_skills": {
         "roles": (HELDOUT,),
         "use_skills": True,
@@ -101,6 +114,7 @@ LIBRARY_ARMS = (
     "refine",
     "refine_feedback",
     "supervised",
+    "supervised_mcp",
     "supervised_skills",
 )
 LIBRARY_SNAPSHOT = "after_build"
@@ -115,6 +129,8 @@ COMPARISONS = (
     ("refine_feedback", "skills"),
     ("supervised", "no_skills"),
     ("supervised", "reuse"),
+    ("supervised_mcp", "reuse"),
+    ("supervised_mcp", "supervised"),
     ("supervised_skills", "no_skills"),
     ("supervised_skills", "skills"),
 )
@@ -248,6 +264,23 @@ def summarise(rows: list[dict]) -> dict:
                 "ignored": len(ignored),
                 "ignored_and_correct": sum(1 for r in ignored if r["correct"]),
             }
+        measured = [r for r in arm_rows if r.get("model_calls")]
+        if measured:
+            entry["cost"] = {
+                "n": len(measured),
+                "mean_tokens": round(
+                    sum(r["prompt_tokens"] + r["completion_tokens"] for r in measured)
+                    / len(measured)
+                ),
+                "mean_model_calls": round(
+                    sum(r["model_calls"] for r in measured) / len(measured), 2
+                ),
+                "mean_seconds": round(sum(r["seconds"] for r in measured) / len(measured), 1),
+                "largest_worker_call": max(r["largest_worker_call"] for r in measured),
+                "largest_supervisor_call": max(r["largest_supervisor_call"] for r in measured),
+                "questions_over_context_limit": sum(1 for r in measured if r["context_exceeded"]),
+                "questions_with_a_cut_off_reply": sum(1 for r in measured if r["replies_cut_off"]),
+            }
         variants = sorted({r.get("variant") or "" for r in arm_rows} - {""})
         if variants:
             entry["by_variant"] = {
@@ -272,6 +305,10 @@ def summarise(rows: list[dict]) -> dict:
                 "steps": sum(int(r.get("steps") or 0) for r in planned),
                 "steps_with_skill": sum(int(r.get("steps_with_skill") or 0) for r in planned),
                 "fell_back": reasons,
+                "skills_loaded": sum(int(r.get("skills_loaded") or 0) for r in arm_rows),
+                "agents_without_tools": sum(
+                    int(r.get("agents_without_tools") or 0) for r in arm_rows
+                ),
             }
         ranked = [r for r in arm_rows if r.get("in_order") is not None]
         if ranked:
@@ -344,8 +381,52 @@ FIELDS = [
     "steps",
     "steps_with_skill",
     "supervisor_fallback",
+    "skills_loaded",
+    "agents_without_tools",
+    "model_calls",
+    "prompt_tokens",
+    "completion_tokens",
+    "largest_worker_call",
+    "largest_supervisor_call",
+    "context_exceeded",
+    "replies_cut_off",
+    "seconds",
     "error",
 ]
+COUNT_FIELDS = (
+    "skills_loaded",
+    "agents_without_tools",
+    "model_calls",
+    "prompt_tokens",
+    "completion_tokens",
+    "largest_worker_call",
+    "largest_supervisor_call",
+    "context_exceeded",
+    "replies_cut_off",
+)
+
+
+def model_cost(result: dict) -> dict:
+    """What the model calls behind one answer cost. The size of a call is its prompt and
+    reply together, which is what has to fit in a model's context."""
+    calls = result.get("usage") or []
+    agents = (result.get("supervisor") or {}).get("agents") or []
+
+    def largest(*roles: str) -> int:
+        sizes = [c["prompt_tokens"] + c["completion_tokens"] for c in calls if c["role"] in roles]
+        return max(sizes, default=0)
+
+    return {
+        "skills_loaded": sum(len(a["skills_loaded"]) for a in agents),
+        "agents_without_tools": sum(1 for a in agents if not a["tools"]),
+        "model_calls": len(calls),
+        "prompt_tokens": sum(c["prompt_tokens"] for c in calls),
+        "completion_tokens": sum(c["completion_tokens"] for c in calls),
+        "largest_worker_call": largest("worker"),
+        "largest_supervisor_call": largest("supervisor", "synthesis"),
+        "context_exceeded": sum(1 for c in calls if c["context_exceeded"]),
+        "replies_cut_off": sum(1 for c in calls if c["cut_off"]),
+    }
 
 
 def _optional_bool(value):
@@ -371,6 +452,10 @@ def load_rows(path: Path) -> list[dict]:
         row["steps"] = int(row.get("steps") or 0)
         row["steps_with_skill"] = int(row.get("steps_with_skill") or 0)
         row["supervisor_fallback"] = row.get("supervisor_fallback") or ""
+        # Rows written before the cost was recorded have no model calls.
+        for key in COUNT_FIELDS:
+            row[key] = int(row.get(key) or 0)
+        row["seconds"] = float(row.get("seconds") or 0)
     return rows
 
 
@@ -433,6 +518,7 @@ def _record_code(path: Path, row: dict, result: dict, printed: str, first_code: 
         "printed": printed[:600],
         "error": result.get("error"),
         "supervisor": result.get("supervisor"),
+        "usage": result.get("usage"),
     }
     with open(path, "a") as fh:
         fh.write(json.dumps(entry, default=str) + "\n")
@@ -474,6 +560,7 @@ def run_arm(
         if done and (arm, item["id"]) in done:
             continue
         printed = io.StringIO()
+        started = time.monotonic()
         result = _guarded(lambda item=item: ask(item["question"], use_skills), timeout_s, printed)
         _stop_if_skill_model_is_down(arm, item, result)
         ok = bool(result.get("ok"))
@@ -483,7 +570,15 @@ def run_arm(
             if not result.get("ok"):
                 return "", None
             try:
-                verdict = judge(item, result, printed.getvalue())
+                # Only what the code that counted printed and assigned is its answer. An
+                # attempt that was refused may have printed the right number before.
+                output = result.get("printed", printed.getvalue())
+                if "answer_names" in result and "namespace" in result:
+                    kept = {*result.get("before", ()), *result["answer_names"]}
+                    result["namespace"] = {
+                        k: v for k, v in result["namespace"].items() if k in kept
+                    }
+                verdict = judge(item, result, output)
             except Exception as exc:  # a judging bug must not stop the run
                 print(f"[{arm}] {item['id']}: judge failed: {exc}", flush=True)
                 return "", None
@@ -495,6 +590,7 @@ def run_arm(
             match_source, in_order = _judge(result, printed)
             if ok and not match_source and settings.get("feedback") and report_wrong:
                 feedback = True
+                first_usage = result.get("usage") or []
                 first_code = result.get("code")
                 printed = io.StringIO()
                 first_skill = (result.get("skill_id"), result.get("skill_source"))
@@ -506,6 +602,7 @@ def run_arm(
                 _stop_if_skill_model_is_down(arm, item, result)
                 ok = bool(result.get("ok"))
                 attempts += int(result.get("attempts") or 0)
+                result["usage"] = first_usage + (result.get("usage") or [])
                 if result.get("skill_id") is None:
                     result["skill_id"], result["skill_source"] = first_skill
                 match_source, in_order = _judge(result, printed)
@@ -529,6 +626,8 @@ def run_arm(
             "steps": (result.get("supervisor") or {}).get("steps", 0),
             "steps_with_skill": (result.get("supervisor") or {}).get("steps_with_skill", 0),
             "supervisor_fallback": (result.get("supervisor") or {}).get("fallback") or "",
+            **model_cost(result),
+            "seconds": round(time.monotonic() - started, 1),
             "error": (result.get("error") or "")[:300],
         }
         rows.append(row)
@@ -556,6 +655,21 @@ def run_arm(
             status += " (after being told the first answer was wrong)"
         print(f"[{arm}] {item['id']}: {status}", flush=True)
     return rows
+
+
+def check_setup(out_dir: Path, setup: dict) -> None:
+    """Record which models and limits a run uses, and refuse to resume it with others."""
+    path = out_dir / "setup.json"
+    if path.exists():
+        earlier = json.loads(path.read_text())
+        if earlier != setup:
+            raise SystemExit(
+                f"{path} was written by a run with another set-up. Use another --out.\n"
+                f"then: {json.dumps(earlier)}\nnow:  {json.dumps(setup)}"
+            )
+        return
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(setup, indent=2))
 
 
 def write_summary(rows: list[dict], out_dir: Path) -> dict:
@@ -606,6 +720,7 @@ def main() -> None:
     # Importing spe_startup connects to DATABASE_URL and reads the permit's views,
     # exactly as a notebook kernel does.
     import pandas as pd
+    import requests
     from sqlalchemy import event, text
 
     import spe_startup as spe
@@ -642,7 +757,9 @@ def main() -> None:
             "available_views": list(spe.available_views),
         }
 
-    def make_ask(refine: bool, synthesize: bool, supervise: bool = False):
+    def make_ask(
+        refine: bool, synthesize: bool, supervise: bool = False, domain_agents: bool = False
+    ):
         def ask(question: str, use_skills: bool) -> dict:
             namespace = new_namespace()
             before = set(namespace)
@@ -654,6 +771,7 @@ def main() -> None:
                 refine_skills=refine,
                 synthesize_skills=synthesize,
                 supervise=supervise,
+                domain_agents=domain_agents,
             )
             return {**result, "namespace": namespace, "before": before}
 
@@ -692,6 +810,9 @@ def main() -> None:
         return where, in_order
 
     out_dir = Path(args.out)
+    health = requests.get(f"{spe.LLM_GATEWAY_URL}/health", timeout=15)
+    health.raise_for_status()
+    check_setup(out_dir, health.json()["models"])
     rows_path = out_dir / "skill_eval_rows.csv"
     rows = load_rows(rows_path)  # resume: rows from an interrupted run are kept
     done = {(r["arm"], r["question_id"]) for r in rows}
@@ -716,6 +837,7 @@ def main() -> None:
                 ARM_SETTINGS[arm]["refine"],
                 ARM_SETTINGS[arm].get("synthesize", True),
                 ARM_SETTINGS[arm].get("supervise", False),
+                ARM_SETTINGS[arm].get("domain_agents", False),
             ),
             timeout_s=args.timeout,
             rows_path=rows_path,

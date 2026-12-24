@@ -140,13 +140,25 @@ result = run_assistant("How many women born before 1960 had an inpatient visit?"
 
 ### Supervisor mode
 
-For a question that needs several results joined, `run_assistant(..., supervise=True)` lets a stronger model coordinate the small one (`docs/figures/supervisor.png`):
+For a question that needs several results joined, `run_assistant(..., supervise=True)` lets a stronger model coordinate the small one (`docs/figures/domain_agents.svg`):
 
 1. **Plan.** The supervisor (`SUPERVISOR_PROVIDER`, by default the skill-writing model) splits the question into at most three steps, one view each (`POST /chat/spe/plan`). It sees the question and the view and column names only.
-2. **Steps.** Each step is asked through the ordinary copilot path: the small model, a stored skill if one matches, one retry. A step's result may list patients; it stays in a separate workspace in the SPE as `step1`, `step2`, `step3`.
+2. **Steps.** Each step goes to the agent of its view's domain (conditions, drugs, measurements, visits or persons), with one retry. An agent has a context of its own: it is told of its own view only and looks up its domain's skills itself, through MCP (below). `domain_agents=False` uses the ordinary copilot for the steps instead. A step's result may list patients; it stays in a separate workspace in the SPE as `step1`, `step2`, `step3`.
 3. **Combine.** The supervisor writes the code that joins the step variables (`POST /chat/spe/combine`). It is told each variable's type and column names, never a value; column names it cannot recognise as words from the question, the views or the code are hidden, and errors are masked as everywhere else. The code runs in the SPE, and a result that keeps a person identifier is refused. Only what this code defines is copied back to the notebook.
 
 A one-step plan, an unusable plan, a failed step or failing combining code falls back to the ordinary copilot on the whole question. Stored skills must aggregate, so a step that needs a list of patients is written by the small model itself. Every supervisor call is audit-logged, and `use_skills=False` switches the supervisor off.
+
+### Skills through MCP
+
+The skill library is an MCP server (`apps/llm_gateway/skill_mcp.py`) with two tools: `list_skills(domain)` gives names and one-line descriptions, `load_skill(name, domain)` gives one skill's code and example call. A prompt so holds only the skills an agent asked for. The domain agents connect to it inside the gateway and cannot choose another domain; other MCP clients on the same machine can use `http://localhost:8006/mcp`. It serves only skills that may be reused, never data, and every call is audit-logged.
+
+A skill belongs to the domain whose view it reads. A general skill, one that takes its view and columns as arguments, is offered to every domain whose view has those columns, with the example call rewritten for that view. A skill that reads several views belongs to no domain and is offered by the ordinary copilot only.
+
+### Local models
+
+With `LLM_PROVIDER`, `SKILL_SYNTH_PROVIDER` and `SUPERVISOR_PROVIDER` set to `local`, nothing leaves your own servers. Any server with an OpenAI-compatible API works (Ollama, vLLM, SGLang, llama.cpp). `LOCAL_BASE_URL`, `LOCAL_API_KEY` and `LOCAL_MODEL` describe the worker, and `SUPERVISOR_MODEL` (with its own address and key if needed) the supervisor, which then also writes the skills; see `.env.example`. `GET /health` shows which model has which role.
+
+`LLM_CONTEXT_LIMIT` refuses a call whose prompt and reply need more tokens than that, counted by the model's server. The question then counts as failed.
 
 Reviewing skills:
 
@@ -161,7 +173,7 @@ curl -s -X POST http://localhost:8006/skills/<id>/approve \
 
 The evaluation asks whether skills help on questions the copilot has not seen.
 
-**Questions.** `evaluation/questions.json` holds 72 questions in 24 families. A family is one kind of analysis (patients with a diagnosis, counts per year, top 10 concepts, patients by sex or decade of birth, inpatient visits, patients in two views, and so on). Each family has one `library` question, one `heldout` rewording of it, and one `heldout` transfer to another view or parameter. Skills are built on the 24 library questions and measured on the 48 held-out ones.
+**Questions.** `evaluation/questions.json` holds 108 questions in 36 families. A family is one kind of analysis (patients with a diagnosis, counts per year, top 10 concepts, patients by sex or decade of birth, inpatient visits, patients in two views, and so on). Each family has one `library` question, one `heldout` rewording of it, and one `heldout` transfer to another view or parameter. Skills are built on the 36 library questions and measured on the 72 held-out ones.
 
 **References.** Every question has `reference_sql`, run as the permit's own user on the same views the copilot sees. `evaluation/reference_pandas.py` computes every answer a second time in pandas, and `python -m evaluation.check_references` requires the two to agree. Run it after changing a question, the data or the permit.
 
@@ -171,16 +183,17 @@ The evaluation asks whether skills help on questions the copilot has not seen.
 
 | Arm | Questions | What it does |
 |---|---|---|
-| `no_skills` | all 72 | Skills off: the baseline |
-| `build` | 24 library | Skills on from an empty store; failures make the synthesis model write skills. The library is saved afterwards |
-| `reuse` | 48 held-out | Starts from the saved library and uses only stored skills; no new skill is written. Shows what the library is worth on new questions |
-| `skills` | 48 held-out | As `reuse`, and a failure without a matching skill makes the synthesis model write one for that question |
-| `refine` | 48 held-out | Starts from the same library; a stored skill is revised when code that used it fails |
-| `refine_feedback` | 48 held-out | As `refine`, and an answer that runs but is wrong is reported to the copilot once. The evaluation knows this from the reference; in a real SPE the researcher would have to say so |
+| `no_skills` | all 108 | Skills off: the baseline |
+| `build` | 36 library | Skills on from an empty store; failures make the synthesis model write skills. The library is saved afterwards |
+| `reuse` | 72 held-out | Starts from the saved library and uses only stored skills; no new skill is written. Shows what the library is worth on new questions |
+| `skills` | 72 held-out | As `reuse`, and a failure without a matching skill makes the synthesis model write one for that question |
+| `refine` | 72 held-out | Starts from the same library; a stored skill is revised when code that used it fails |
+| `refine_feedback` | 72 held-out | As `refine`, and an answer that runs but is wrong is reported to the copilot once. The evaluation knows this from the reference; in a real SPE the researcher would have to say so |
 | `supervised` | held-out | As `reuse`, with the supervisor splitting each question into steps (supervisor mode). Compare with `reuse` |
+| `supervised_mcp` | held-out | As `supervised`, but each step is done by its domain's agent, which looks skills up through MCP. Compare with `reuse` (one agent) and `supervised` |
 | `supervised_skills` | held-out | As `skills`, with the supervisor. Compare with `skills` |
 
-`evaluation/questions_multistep.json` holds 12 more questions that need two or three results combined (patients in two views, a condition per sex, a date after a first visit), each with a reference in SQL and in pandas. Run the supervised arms on them with `--questions evaluation/questions_multistep.json`; `check_references` takes the same option.
+`evaluation/questions_multistep.json` holds 36 more questions that need two or three results combined (patients in two views, a condition per sex, a date after a first visit), each with a reference in SQL and in pandas. Run the supervised arms on them with `--questions evaluation/questions_multistep.json`; `check_references` takes the same option.
 
 ```bash
 python -m evaluation.setup_permit        # creates the evaluation permit, writes permit.env
@@ -190,7 +203,7 @@ SKILL_STORE_URL=<the gateway's DATABASE_URL> LLM_GATEWAY_URL=http://localhost:80
   python -m evaluation.skill_eval --out evaluation/results
 ```
 
-The run empties the gateway's skill store (after copying it once to `llm_skills_backup_before_evaluation`) and resets it between arms, which is why it needs the gateway's database. It writes one row per question and arm, a summary with solved and correct rates, Wilson intervals, results by variant, paired McNemar tests between arms and how often each skill was used and right, and the skill store after each arm (`skills_after_<arm>.json`). An interrupted run resumes. The generated code and a preview of each answer are in `skill_eval_code.jsonl`, for checking verdicts by hand. A database statement of the generated code is ended after 60 seconds (`--statement-timeout`), and the process may use 3 GB of memory (`--memory-limit`).
+The run empties the gateway's skill store (after copying it once to `llm_skills_backup_before_evaluation`) and resets it between arms, which is why it needs the gateway's database. It writes one row per question and arm, a summary with solved and correct rates, Wilson intervals, results by variant, paired McNemar tests between arms and how often each skill was used and right, and the skill store after each arm (`skills_after_<arm>.json`). An interrupted run resumes, unless the gateway now uses other models or limits than `setup.json` in the output folder says. Each row also has the tokens, model calls and seconds the answer took and the largest single call (prompt and reply), which `cost` in the summary averages per arm. The generated code and a preview of each answer are in `skill_eval_code.jsonl`, for checking verdicts by hand. A database statement of the generated code is ended after 60 seconds (`--statement-timeout`), and the process may use 3 GB of memory (`--memory-limit`).
 
 `python -m evaluation.revalidate_skills` applies the validation rule to a library that is already saved, without calling a model, and saves the result under another name for `--library`.
 
@@ -314,6 +327,7 @@ Key test files for thesis evaluation:
 | `test_projection.py` | Patient subquery is scoped to permitted domains; the CDM-shaped views apply the same filters and hide identifiers; the user can write only to the results schema; teardown drops every schema and the user |
 | `test_skill_synthesis.py` | A failing primary model escalates to skill synthesis; stored skills are reused |
 | `test_skill_pipeline.py` | Unsafe skills are refused; skills are validated by a real run before reuse; the notebook helper and the evaluation harness work |
+| `test_domain_agents.py` | Worker and supervisor can be different local models; tokens are recorded and the context limit holds; an agent sees its own view and its own domain's reusable skills only |
 | `test_supervisor.py` | Unusable plans are refused; the supervisor sees names, never values; step results that list patients never reach the notebook; every failure falls back to the ordinary copilot |
 
 ## EHDS Compliance

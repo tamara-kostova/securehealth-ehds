@@ -17,8 +17,9 @@ when SKILL_REQUIRE_APPROVAL is set). A stored skill is never overwritten: a new 
 with a taken name is stored under a numbered name.
 """
 
+import ast
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from sqlalchemy import text
@@ -81,6 +82,139 @@ def _to_skill(row) -> Skill:
         parent_id=row.parent_id,
         superseded_by=row.superseded_by,
     )
+
+
+# The permit view that holds each domain's records (projection.py builds them). One agent
+# per domain works with one view.
+DOMAIN_VIEWS = {
+    "Condition": "conditions",
+    "Drug": "drugs",
+    "Measurement": "measurements",
+    "Visit": "visits",
+    "Person": "persons",
+}
+
+
+def view_domain(view: str) -> str | None:
+    return next((d for d, v in DOMAIN_VIEWS.items() if v == view), None)
+
+
+# The columns that every event view has under a name of its own. A skill that takes the view
+# and these as arguments works on any of them. `persons` has only the patient column.
+_COUNTERPARTS = {
+    "Condition": {"concept": "condition_concept_id", "date": "condition_start_date"},
+    "Drug": {"concept": "drug_concept_id", "date": "drug_exposure_start_date"},
+    "Measurement": {"concept": "measurement_concept_id", "date": "measurement_date"},
+    "Visit": {"concept": "visit_concept_id", "date": "visit_start_date"},
+    "Person": {},
+}
+# Columns that only one view has: a skill that needs one belongs to that view.
+_ONLY_ONE_VIEW = {"visit_end_date", "gender_concept_id", "year_of_birth"}
+
+
+def _fixed_words(code: str) -> set[str]:
+    """Words in the strings of a function's body. Defaults of its parameters are left
+    out, because a caller can replace them, and so are docstrings."""
+    tree = ast.parse(code)
+    skipped = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            skipped.add(id(node.value))
+        if isinstance(node, ast.arguments):
+            for default in [*node.defaults, *(d for d in node.kw_defaults if d)]:
+                skipped |= {id(n) for n in ast.walk(default)}
+    return {
+        word
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in skipped
+        for word in re.findall(r"\w+", node.value.lower())
+    }
+
+
+def for_domain(skill: Skill, domain: str) -> Skill | None:
+    """The skill as an agent of `domain` may use it, or None when it does not fit.
+
+    A skill of the domain is returned as it is. A general skill, one that takes its view
+    and columns as arguments, fits the other domains too: it comes back with an example
+    call that names this domain's view and columns. Concept IDs in the example are left
+    alone, since the question supplies them.
+    """
+    own = skill_domain(skill)
+    if own == domain:
+        return skill
+    if not own or domain not in _COUNTERPARTS:
+        return None
+    try:
+        fixed = _fixed_words(skill.code)
+        used = {
+            word
+            for node in ast.walk(ast.parse(skill.example_call))
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            for word in re.findall(r"\w+", node.value.lower())
+        }
+    except SyntaxError:
+        return None
+    columns = {c for named in _COUNTERPARTS.values() for c in named.values()} | _ONLY_ONE_VIEW
+    if DOMAIN_VIEWS[own] not in used or fixed & (columns | set(DOMAIN_VIEWS.values())):
+        return None
+    renamed = {DOMAIN_VIEWS[own]: DOMAIN_VIEWS[domain]}
+    for column in used & columns:
+        kind = next((k for k, name in _COUNTERPARTS[own].items() if name == column), None)
+        counterpart = _COUNTERPARTS[domain].get(kind)
+        if counterpart is None:
+            return None
+        renamed[column] = counterpart
+    example = skill.example_call
+    for old, new in renamed.items():
+        example = re.sub(rf"(?<=['\"]){old}(?=['\"])", new, example)
+    return replace(skill, example_call=example)
+
+
+def skill_domain(skill: Skill) -> str:
+    """The domain a skill belongs to: the one whose view it reads, or "" if it reads
+    several or none can be told.
+
+    Skills usually take the view as an argument, so the example call is what names it.
+    The domain is worked out from the code each time and not stored, so it also holds
+    for skills written before there were domains.
+    """
+    found = set()
+    for source in (skill.code, skill.example_call):
+        try:
+            tree = ast.parse(source or "")
+        except SyntaxError:
+            continue
+        descriptions = {
+            id(node.value)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+        }
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and id(node) not in descriptions
+            ):
+                words = set(re.findall(r"\w+", node.value.lower()))
+                found |= {d for d, view in DOMAIN_VIEWS.items() if view in words}
+    return found.pop() if len(found) == 1 else ""
+
+
+def called_functions(text: str, defined: bool = False) -> set[str]:
+    """Names of the functions that code calls by name, or with `defined` those it defines.
+
+    `text` may be a model's reply: its fenced blocks are read then.
+    """
+    blocks = re.findall(r"```(?:python)?\s*\n(.*?)```", text or "", re.DOTALL)
+    try:
+        nodes = list(ast.walk(ast.parse("\n".join(blocks) if blocks else text or "")))
+    except SyntaxError:
+        return set()
+    if defined:
+        return {n.name for n in nodes if isinstance(n, ast.FunctionDef)}
+    return {n.func.id for n in nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
 
 
 def ensure_skills_table() -> None:

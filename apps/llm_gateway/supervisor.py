@@ -33,7 +33,8 @@ Split the question into steps that the smaller model can do one at a time:
 - Prefer steps whose result is a count or a small table. Use a list of patients
   (one row per pseudo_id) only when a later step must be restricted to those patients.
 - Say exactly what the step's result looks like, including its column names.
-- If one query on one view answers the question, return a single step.
+- If one query on one view answers the question, return a single step. A question that
+  needs columns of two views needs a step for each of them.
 - Use only the view and column names you are given, and the codes written in the question.
 
 Reply with JSON only, no markdown:
@@ -46,10 +47,16 @@ Earlier steps have already run. Their results are in variables named step1, step
 step3; you are told what each one holds and its column names, never its values.
 
 Write Python that combines those variables into the answer to the question:
-- `pd` (pandas) and `engine` are loaded. Prefer the step variables; query a view only
-  if a step result is missing something.
+- `pd` (pandas) and `engine` are loaded. The step variables already hold the data: use
+  them and do not run the steps again. Query a view only if a step result is missing
+  something.
 - The answer must be an aggregate: a number, or a small table of counts or averages.
-  Never leave one row per patient in a variable, and do not print patient identifiers.
+  Never leave one row per patient in a variable, not even on the way to the answer, and
+  do not print patient identifiers. Go from the step variables to the aggregate in one
+  expression, for example:
+    result = len(set(step1["pseudo_id"]) & set(step2["pseudo_id"]))   # DataFrames
+    result = len(set(step1) & set(step2))                             # lists
+    result = step1.merge(step2, on="pseudo_id").groupby("<column>").size().reset_index(name="n")
 - Assign the answer to the variable `result` and print it.
 
 Reply with one Python code block and nothing else."""
@@ -57,19 +64,27 @@ Reply with one Python code block and nothing else."""
 
 def parse_plan(raw: str, view_schemas: dict[str, list[str]]) -> tuple[list[dict], str] | None:
     """The steps and the combining note of a plan, or None when the plan is unusable."""
-    text = re.sub(r"^```[a-z]*\n?|\n?```$", "", (raw or "").strip())
-    try:
-        plan = json.loads(text)
-    except (json.JSONDecodeError, TypeError):
-        match = re.search(r"\{.*\}", text, re.DOTALL)
-        if not match:
-            return None
+    # A small model may think aloud and correct itself, so its last usable plan counts.
+    for plan in reversed(_json_objects(raw or "")):
+        checked = _check_plan(plan, view_schemas)
+        if checked:
+            return checked
+    return None
+
+
+def _json_objects(text: str) -> list[dict]:
+    """The outermost JSON objects in a text, in order. Anything around them is skipped."""
+    decoder, found, position = json.JSONDecoder(), [], 0
+    while (position := text.find("{", position)) != -1:
         try:
-            plan = json.loads(match.group(0))
+            value, position = decoder.raw_decode(text, position)
+            found.append(value)
         except json.JSONDecodeError:
-            return None
-    if not isinstance(plan, dict):
-        return None
+            position += 1
+    return found
+
+
+def _check_plan(plan: dict, view_schemas: dict[str, list[str]]) -> tuple[list[dict], str] | None:
     steps = plan.get("steps")
     if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:
         return None

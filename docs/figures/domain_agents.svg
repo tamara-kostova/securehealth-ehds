@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#333"/>
+    </marker>
+    <marker id="ap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#6a3d9a"/>
+    </marker>
+    <style>
+      .t{font-size:16px;font-weight:bold;fill:#111}
+      .b{font-size:12.5px;fill:#222}
+      .i{font-size:12.5px;fill:#222;font-style:italic}
+      .s{font-size:11.5px;fill:#444}
+      .l{font-size:11.5px;fill:#333;font-style:italic}
+      .lp{font-size:11.5px;fill:#6a3d9a;font-style:italic}
+      .tag{font-size:11px;font-weight:bold}
+      .ln{stroke:#333;stroke-width:1.6;fill:none}
+      .lnp{stroke:#6a3d9a;stroke-width:1.6;fill:none}
+    </style>
+  </defs>
+  <rect width="1200" height="760" fill="#fff"/>
+
+  <!-- Researcher -->
+  <circle cx="70" cy="50" r="14" fill="none" stroke="#333" stroke-width="1.6"/>
+  <path d="M46,100 Q70,66 94,100" fill="none" stroke="#333" stroke-width="1.6"/>
+  <text x="70" y="120" class="b" text-anchor="middle">Researcher</text>
+  <path d="M100,72 L148,72" class="ln" marker-end="url(#a)"/>
+
+  <!-- Question -->
+  <rect x="150" y="40" width="1020" height="65" rx="8" fill="#e8f0fb" stroke="#3b6db3" stroke-width="1.6"/>
+  <text x="165" y="65" class="t">Question, asked in the SPE notebook</text>
+  <text x="165" y="89" class="i">Example: "How many women born before 1960 had an inpatient visit?"</text>
+
+  <!-- Gateway zone -->
+  <rect x="150" y="130" width="460" height="540" rx="10" fill="#faf7fd" stroke="#6a3d9a" stroke-width="2" stroke-dasharray="8 5"/>
+  <text x="165" y="153" class="s" font-weight="bold" fill="#6a3d9a">LLM GATEWAY: neither model sees rows</text>
+
+  <!-- SPE zone -->
+  <rect x="720" y="130" width="450" height="540" rx="10" fill="#fff8e6" stroke="#c98a00" stroke-width="2" stroke-dasharray="8 5"/>
+  <text x="735" y="153" class="s" font-weight="bold" fill="#8a5d00">SPE: patient-level data stays here</text>
+
+  <!-- Question to supervisor -->
+  <path d="M540,105 L540,163" class="ln" marker-end="url(#a)"/>
+
+  <!-- 1 Supervisor -->
+  <rect x="170" y="165" width="420" height="105" rx="8" fill="#f1eafa" stroke="#6a3d9a" stroke-width="1.6"/>
+  <text x="185" y="190" class="t">1. Supervisor plans (local model, one call)</text>
+  <text x="575" y="189" class="tag" text-anchor="end" fill="#6a3d9a"></text>
+  <text x="185" y="212" class="b">Splits the question into at most 3 steps</text>
+  <text x="185" y="233" class="i">Step 1, persons: women born before 1960</text>
+  <text x="185" y="251" class="i">Step 2, visits: patients with an inpatient visit</text>
+
+  <!-- Permit views -->
+  <rect x="740" y="165" width="410" height="105" rx="8" fill="#fff" stroke="#c98a00" stroke-width="1.6"/>
+  <text x="755" y="190" class="t">Permit views</text>
+  <text x="755" y="212" class="b">conditions, drugs, measurements, visits, persons</text>
+  <text x="755" y="233" class="b">Only code that runs in the SPE reads their rows</text>
+  <path d="M738,218 L592,218" class="lnp" marker-end="url(#ap)"/>
+  <text x="665" y="204" class="lp" text-anchor="middle">view and column</text>
+  <text x="665" y="236" class="lp" text-anchor="middle">names only</text>
+
+  <!-- Supervisor to worker -->
+  <path d="M200,270 L200,303" class="ln" marker-end="url(#a)"/>
+  <text x="212" y="291" class="l">plan with 2 or 3 steps; a 1-step plan runs as the ordinary copilot</text>
+
+  <!-- 2 Worker -->
+  <rect x="170" y="305" width="420" height="155" rx="8" fill="#e8f0fb" stroke="#3b6db3" stroke-width="1.6"/>
+  <text x="185" y="330" class="t">2. One agent per step, chosen by its view</text>
+  <text x="575" y="329" class="tag" text-anchor="end" fill="#3b6db3">NEW</text>
+  <text x="185" y="353" class="b">Agents: condition, drug, measurement, visit, person</text>
+  <text x="185" y="374" class="b">Own context: its view, its step, earlier step names</text>
+  <text x="185" y="395" class="b">MCP list_skills: names of its domain's skills</text>
+  <text x="185" y="416" class="b">MCP load_skill: the code of the one it wants</text>
+  <text x="185" y="443" class="s">Writes code that calls the skill, or its own; one retry (local model)</text>
+
+  <!-- Steps run here -->
+  <rect x="740" y="305" width="410" height="155" rx="8" fill="#fff" stroke="#c98a00" stroke-width="1.6"/>
+  <text x="755" y="330" class="t">Step code runs here</text>
+  <text x="755" y="353" class="b">step1 = women born before 1960</text>
+  <text x="755" y="374" class="b">step2 = patients with an inpatient visit</text>
+  <text x="755" y="395" class="b">Results stay here as variables</text>
+  <text x="755" y="416" class="b">They may be patient-level, so they never leave</text>
+
+  <!-- Worker and SPE arrows -->
+  <path d="M592,345 L738,345" class="lnp" marker-end="url(#ap)"/>
+  <text x="665" y="337" class="lp" text-anchor="middle">code for the step</text>
+  <path d="M738,395 L592,395" class="lnp" marker-end="url(#ap)"/>
+  <text x="665" y="387" class="lp" text-anchor="middle">error text, if it fails</text>
+
+  <!-- Worker to combine -->
+  <path d="M200,460 L200,518" class="ln" marker-end="url(#a)"/>
+  <text x="212" y="494" class="l">after the last step</text>
+
+  <!-- 3 Combine -->
+  <rect x="170" y="520" width="420" height="120" rx="8" fill="#f1eafa" stroke="#6a3d9a" stroke-width="1.6"/>
+  <text x="185" y="545" class="t">3. Supervisor combines (local model, one call)</text>
+  <text x="575" y="544" class="tag" text-anchor="end" fill="#6a3d9a"></text>
+  <text x="185" y="568" class="b">Sees the question and the names step1, step2</text>
+  <text x="185" y="589" class="b">Does not see their values</text>
+  <text x="185" y="610" class="b">Writes the final code that joins them</text>
+
+  <!-- Variable names to combine -->
+  <path d="M738,440 L665,440 L665,555 L592,555" class="lnp" marker-end="url(#ap)"/>
+  <text x="659" y="486" class="lp" text-anchor="end">variable</text>
+  <text x="659" y="500" class="lp" text-anchor="end">names</text>
+  <text x="659" y="514" class="lp" text-anchor="end">only</text>
+
+  <!-- Final code runs here -->
+  <rect x="740" y="520" width="410" height="120" rx="8" fill="#fff" stroke="#c98a00" stroke-width="1.6"/>
+  <text x="755" y="545" class="t">Final code runs here</text>
+  <text x="755" y="568" class="b">Joins step1 and step2</text>
+  <text x="755" y="589" class="b">Answer: one number (an aggregate)</text>
+  <text x="755" y="610" class="b">A result with a person identifier is refused</text>
+  <path d="M592,605 L738,605" class="lnp" marker-end="url(#ap)"/>
+  <text x="665" y="597" class="lp" text-anchor="middle">final code</text>
+
+  <!-- Audit -->
+  <rect x="150" y="695" width="1020" height="40" rx="8" fill="#f2f2f2" stroke="#777" stroke-width="1.4"/>
+  <text x="660" y="720" class="b" text-anchor="middle">Audit log: every model call and skill lookup above is recorded. use_skills=false switches the supervisor off.</text>
+</svg>
