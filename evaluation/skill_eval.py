@@ -12,8 +12,17 @@ and measured on the held-out ones, so a result shows whether a skill helps on a 
 question and not only whether it is found again for the same one.
 
     no_skills        skills off, every question (the baseline)
-    build            skills on, library questions: failures make the stronger model
-                     write skills. The skill store is emptied first and saved afterwards.
+    build            skills on, library questions. The stronger model writes a skill for
+                     every one of them, also when the small model's own code ran, unless a
+                     stored skill already answered it. The answers are judged as they were
+                     before that. The skill store is emptied first and saved afterwards.
+                     With --skills-on-failure-only a skill is written only after a failure.
+    build_steps      ten single steps, such as "find the patients with condition X", each
+                     given to the agent of its domain (questions_steps.json). As in build,
+                     a skill is written for each, and it may return patients. They
+                     are added to the library that build saved (--library does not apply;
+                     running the arm again replaces them), and only steps of supervised questions are
+                     ever offered them, so the other arms are not affected.
     reuse            held-out questions, starting from the saved library. Only stored
                      skills are used and no new one is written, so this arm shows what
                      the library is worth on questions it was not built from.
@@ -24,6 +33,10 @@ question and not only whether it is found again for the same one.
     refine_feedback  as refine, and when an answer runs but is wrong the copilot is told
                      so once. The evaluation knows this from the reference answer; in a
                      real SPE it would have to come from the researcher.
+    supervised_mcp   as supervised, but each step is done by the agent of its data domain,
+                     which sees that domain's view only and looks its skills up through
+                     MCP. Comparing it with reuse shows what the split into agents is
+                     worth, and `cost` in the summary what it does to the context size.
     supervised       held-out questions, from the saved library, stored skills only: a
                      stronger model splits each question into steps, the copilot does
                      each step, and the stronger model combines them (run_supervised in
@@ -32,7 +45,8 @@ question and not only whether it is found again for the same one.
                      `skills`. Compare it with `skills`, and `supervised` with `reuse`.
 
 A question counts as solved when the generated code runs without an error and its
-result does not carry a person identifier. A database statement that runs longer than
+answer does not carry a person identifier. In every arm alike, the code may use
+patient-level tables on the way to the answer. A database statement that runs longer than
 --statement-timeout (60 seconds) is ended by the database and counts as an error, and so
 does code that needs more memory than --memory-limit (3 GB). A solved question is also checked for
 correctness: each question has `reference_sql`, run as the permit's user on the same
@@ -62,14 +76,16 @@ import math
 import os
 import resource
 import signal
+import time
 from pathlib import Path
 
-LIBRARY, HELDOUT = "library", "heldout"
+LIBRARY, HELDOUT, STEP = "library", "heldout", "step"
 
 # For each arm: which questions it runs and how the copilot is called.
 ARM_SETTINGS = {
     "no_skills": {"roles": (LIBRARY, HELDOUT), "use_skills": False, "refine": False},
     "build": {"roles": (LIBRARY,), "use_skills": True, "refine": False},
+    "build_steps": {"roles": (STEP,), "use_skills": True, "refine": False, "single_steps": True},
     "reuse": {"roles": (HELDOUT,), "use_skills": True, "refine": False, "synthesize": False},
     "skills": {"roles": (HELDOUT,), "use_skills": True, "refine": False},
     "refine": {"roles": (HELDOUT,), "use_skills": True, "refine": True},
@@ -86,6 +102,14 @@ ARM_SETTINGS = {
         "synthesize": False,
         "supervise": True,
     },
+    "supervised_mcp": {
+        "roles": (HELDOUT,),
+        "use_skills": True,
+        "refine": False,
+        "synthesize": False,
+        "supervise": True,
+        "domain_agents": True,
+    },
     "supervised_skills": {
         "roles": (HELDOUT,),
         "use_skills": True,
@@ -96,14 +120,19 @@ ARM_SETTINGS = {
 ARMS = tuple(ARM_SETTINGS)
 # Arms that start from the library saved after `build`.
 LIBRARY_ARMS = (
+    "build_steps",
     "reuse",
     "skills",
     "refine",
     "refine_feedback",
     "supervised",
+    "supervised_mcp",
     "supervised_skills",
 )
 LIBRARY_SNAPSHOT = "after_build"
+# The library as `build` left it. `build_steps` always starts from this one, so that
+# running it again replaces its skills instead of adding them a second time.
+BEFORE_STEPS_SNAPSHOT = "before_steps"
 # Paired comparisons reported in the summary, on the questions both arms ran.
 COMPARISONS = (
     ("build", "no_skills"),
@@ -115,6 +144,8 @@ COMPARISONS = (
     ("refine_feedback", "skills"),
     ("supervised", "no_skills"),
     ("supervised", "reuse"),
+    ("supervised_mcp", "reuse"),
+    ("supervised_mcp", "supervised"),
     ("supervised_skills", "no_skills"),
     ("supervised_skills", "skills"),
 )
@@ -235,6 +266,9 @@ def summarise(rows: list[dict]) -> dict:
                 "skills_refined": sum(1 for r in arm_rows if r["skill_source"] == "refined"),
             }
         )
+        written = [r["skill_written"] for r in arm_rows if r.get("skill_written")]
+        if written:
+            entry["skills_written_on_purpose"] = {s: written.count(s) for s in sorted(set(written))}
         offered = [r for r in arm_rows if r.get("skill_called") is not None]
         if offered:
             # Did the small model use the skill it was given, and did that decide it?
@@ -247,6 +281,23 @@ def summarise(rows: list[dict]) -> dict:
                 "called_and_correct": sum(1 for r in used if r["correct"]),
                 "ignored": len(ignored),
                 "ignored_and_correct": sum(1 for r in ignored if r["correct"]),
+            }
+        measured = [r for r in arm_rows if r.get("model_calls")]
+        if measured:
+            entry["cost"] = {
+                "n": len(measured),
+                "mean_tokens": round(
+                    sum(r["prompt_tokens"] + r["completion_tokens"] for r in measured)
+                    / len(measured)
+                ),
+                "mean_model_calls": round(
+                    sum(r["model_calls"] for r in measured) / len(measured), 2
+                ),
+                "mean_seconds": round(sum(r["seconds"] for r in measured) / len(measured), 1),
+                "largest_worker_call": max(r["largest_worker_call"] for r in measured),
+                "largest_supervisor_call": max(r["largest_supervisor_call"] for r in measured),
+                "questions_over_context_limit": sum(1 for r in measured if r["context_exceeded"]),
+                "questions_with_a_cut_off_reply": sum(1 for r in measured if r["replies_cut_off"]),
             }
         variants = sorted({r.get("variant") or "" for r in arm_rows} - {""})
         if variants:
@@ -272,6 +323,10 @@ def summarise(rows: list[dict]) -> dict:
                 "steps": sum(int(r.get("steps") or 0) for r in planned),
                 "steps_with_skill": sum(int(r.get("steps_with_skill") or 0) for r in planned),
                 "fell_back": reasons,
+                "skills_loaded": sum(int(r.get("skills_loaded") or 0) for r in arm_rows),
+                "agents_without_tools": sum(
+                    int(r.get("agents_without_tools") or 0) for r in arm_rows
+                ),
             }
         ranked = [r for r in arm_rows if r.get("in_order") is not None]
         if ranked:
@@ -317,8 +372,10 @@ def summarise(rows: list[dict]) -> dict:
 # ── Running ───────────────────────────────────────────────────────────────────
 
 
-class _Timeout(Exception):
-    pass
+class _Timeout(BaseException):
+    """Not an Exception, so that the `except Exception` around generated code (in
+    spe_startup, or in the code itself) cannot take the time limit for an ordinary error
+    and go on without one."""
 
 
 def _raise_timeout(signum, frame):
@@ -344,8 +401,53 @@ FIELDS = [
     "steps",
     "steps_with_skill",
     "supervisor_fallback",
+    "skill_written",
+    "skills_loaded",
+    "agents_without_tools",
+    "model_calls",
+    "prompt_tokens",
+    "completion_tokens",
+    "largest_worker_call",
+    "largest_supervisor_call",
+    "context_exceeded",
+    "replies_cut_off",
+    "seconds",
     "error",
 ]
+COUNT_FIELDS = (
+    "skills_loaded",
+    "agents_without_tools",
+    "model_calls",
+    "prompt_tokens",
+    "completion_tokens",
+    "largest_worker_call",
+    "largest_supervisor_call",
+    "context_exceeded",
+    "replies_cut_off",
+)
+
+
+def model_cost(result: dict) -> dict:
+    """What the model calls behind one answer cost. The size of a call is its prompt and
+    reply together, which is what has to fit in a model's context."""
+    calls = result.get("usage") or []
+    agents = (result.get("supervisor") or {}).get("agents") or []
+
+    def largest(*roles: str) -> int:
+        sizes = [c["prompt_tokens"] + c["completion_tokens"] for c in calls if c["role"] in roles]
+        return max(sizes, default=0)
+
+    return {
+        "skills_loaded": sum(len(a["skills_loaded"]) for a in agents),
+        "agents_without_tools": sum(1 for a in agents if not a["tools"]),
+        "model_calls": len(calls),
+        "prompt_tokens": sum(c["prompt_tokens"] for c in calls),
+        "completion_tokens": sum(c["completion_tokens"] for c in calls),
+        "largest_worker_call": largest("worker"),
+        "largest_supervisor_call": largest("supervisor", "synthesis"),
+        "context_exceeded": sum(1 for c in calls if c["context_exceeded"]),
+        "replies_cut_off": sum(1 for c in calls if c["cut_off"]),
+    }
 
 
 def _optional_bool(value):
@@ -371,6 +473,10 @@ def load_rows(path: Path) -> list[dict]:
         row["steps"] = int(row.get("steps") or 0)
         row["steps_with_skill"] = int(row.get("steps_with_skill") or 0)
         row["supervisor_fallback"] = row.get("supervisor_fallback") or ""
+        # Rows written before the cost was recorded have no model calls.
+        for key in COUNT_FIELDS:
+            row[key] = int(row.get(key) or 0)
+        row["seconds"] = float(row.get("seconds") or 0)
     return rows
 
 
@@ -404,6 +510,12 @@ def _guarded(call, timeout_s: int, printed: io.StringIO) -> dict:
         signal.alarm(0)
 
 
+def needs_skill(result: dict) -> bool:
+    """Whether a library question still needs a skill written for it: not when its answer
+    ran and called one, whether stored earlier or written for this question."""
+    return not (result.get("ok") and result.get("skill_id") and result.get("skill_called"))
+
+
 def answer_preview(result: dict, limit: int = 400) -> dict[str, str]:
     """The tables and single values the generated code left behind, shortened for reading."""
     before = result.get("before", set())
@@ -433,6 +545,7 @@ def _record_code(path: Path, row: dict, result: dict, printed: str, first_code: 
         "printed": printed[:600],
         "error": result.get("error"),
         "supervisor": result.get("supervisor"),
+        "usage": result.get("usage"),
     }
     with open(path, "a") as fh:
         fh.write(json.dumps(entry, default=str) + "\n")
@@ -447,6 +560,7 @@ def run_arm(
     done: set | None = None,
     judge=None,
     report_wrong=None,
+    write_skill=None,
 ) -> list[dict]:
     """Run one arm on the questions that belong to it (see ARM_SETTINGS).
 
@@ -466,6 +580,9 @@ def run_arm(
     With `report_wrong(item, result)`, in an arm whose settings say `feedback`, an
     answer that ran but was judged wrong is reported to the copilot once, and the new
     answer is the one that counts.
+
+    With `write_skill(item, result)`, a skill is then written for the question, unless a
+    skill answered it (needs_skill). The verdict is not affected.
     """
     settings = ARM_SETTINGS.get(arm, {})
     use_skills = settings.get("use_skills", arm != "no_skills")
@@ -474,6 +591,7 @@ def run_arm(
         if done and (arm, item["id"]) in done:
             continue
         printed = io.StringIO()
+        started = time.monotonic()
         result = _guarded(lambda item=item: ask(item["question"], use_skills), timeout_s, printed)
         _stop_if_skill_model_is_down(arm, item, result)
         ok = bool(result.get("ok"))
@@ -483,7 +601,15 @@ def run_arm(
             if not result.get("ok"):
                 return "", None
             try:
-                verdict = judge(item, result, printed.getvalue())
+                # Only what the code that counted printed and assigned is its answer. An
+                # attempt that was refused may have printed the right number before.
+                output = result.get("printed", printed.getvalue())
+                if "answer_names" in result and "namespace" in result:
+                    kept = {*result.get("before", ()), *result["answer_names"]}
+                    result["namespace"] = {
+                        k: v for k, v in result["namespace"].items() if k in kept
+                    }
+                verdict = judge(item, result, output)
             except Exception as exc:  # a judging bug must not stop the run
                 print(f"[{arm}] {item['id']}: judge failed: {exc}", flush=True)
                 return "", None
@@ -495,6 +621,7 @@ def run_arm(
             match_source, in_order = _judge(result, printed)
             if ok and not match_source and settings.get("feedback") and report_wrong:
                 feedback = True
+                first_usage = result.get("usage") or []
                 first_code = result.get("code")
                 printed = io.StringIO()
                 first_skill = (result.get("skill_id"), result.get("skill_source"))
@@ -506,10 +633,21 @@ def run_arm(
                 _stop_if_skill_model_is_down(arm, item, result)
                 ok = bool(result.get("ok"))
                 attempts += int(result.get("attempts") or 0)
+                result["usage"] = first_usage + (result.get("usage") or [])
                 if result.get("skill_id") is None:
                     result["skill_id"], result["skill_source"] = first_skill
                 match_source, in_order = _judge(result, printed)
             correct = bool(match_source)
+        skill_written = ""
+        if write_skill is not None and needs_skill(result):
+            written = _guarded(
+                lambda item=item, result=result: write_skill(item, result),
+                timeout_s,
+                io.StringIO(),
+            )
+            _stop_if_skill_model_is_down(arm, item, written)
+            skill_written = written.get("status") or "none"
+            result["usage"] = (result.get("usage") or []) + (written.get("usage") or [])
         row = {
             "arm": arm,
             "question_id": item["id"],
@@ -529,6 +667,9 @@ def run_arm(
             "steps": (result.get("supervisor") or {}).get("steps", 0),
             "steps_with_skill": (result.get("supervisor") or {}).get("steps_with_skill", 0),
             "supervisor_fallback": (result.get("supervisor") or {}).get("fallback") or "",
+            "skill_written": skill_written,
+            **model_cost(result),
+            "seconds": round(time.monotonic() - started, 1),
             "error": (result.get("error") or "")[:300],
         }
         rows.append(row)
@@ -552,10 +693,27 @@ def run_arm(
         status = "ok" if row["ok"] else "FAILED"
         if row["ok"] and correct is not None:
             status += ", correct" if correct else ", WRONG"
+        if skill_written:
+            status += f", skill {skill_written}"
         if feedback:
             status += " (after being told the first answer was wrong)"
         print(f"[{arm}] {item['id']}: {status}", flush=True)
     return rows
+
+
+def check_setup(out_dir: Path, setup: dict) -> None:
+    """Record which models and limits a run uses, and refuse to resume it with others."""
+    path = out_dir / "setup.json"
+    if path.exists():
+        earlier = json.loads(path.read_text())
+        if earlier != setup:
+            raise SystemExit(
+                f"{path} was written by a run with another set-up. Use another --out.\n"
+                f"then: {json.dumps(earlier)}\nnow:  {json.dumps(setup)}"
+            )
+        return
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(setup, indent=2))
 
 
 def write_summary(rows: list[dict], out_dir: Path) -> dict:
@@ -596,6 +754,12 @@ def main() -> None:
         default=3.0,
         help="GB of memory this process, and so the generated code, may use",
     )
+    parser.add_argument(
+        "--skills-on-failure-only",
+        action="store_true",
+        help="in build and build_steps, write a skill only when the small model fails "
+        "(as in runs before 24 December 2026), not for every library question",
+    )
     args = parser.parse_args()
 
     # Generated code sometimes loads whole views and joins them in pandas. Without a limit
@@ -606,6 +770,7 @@ def main() -> None:
     # Importing spe_startup connects to DATABASE_URL and reads the permit's views,
     # exactly as a notebook kernel does.
     import pandas as pd
+    import requests
     from sqlalchemy import event, text
 
     import spe_startup as spe
@@ -642,7 +807,37 @@ def main() -> None:
             "available_views": list(spe.available_views),
         }
 
-    def make_ask(refine: bool, synthesize: bool, supervise: bool = False):
+    questions = json.loads(Path(args.questions).read_text())
+    # The steps extend the library, so they belong to a run that has library questions.
+    if "build_steps" in args.arms and any(q.get("role") == LIBRARY for q in questions):
+        questions += json.loads(Path(__file__).with_name("questions_steps.json").read_text())
+    steps = {q["question"]: q for q in questions if q.get("role") == STEP}
+
+    def ask_step(question: str, use_skills: bool) -> dict:
+        """One step as run_supervised would ask it, without a supervisor."""
+        item = steps[question]
+        namespace = new_namespace()
+        before = set(namespace)
+        step = {
+            "name": "step1",
+            "view": item["view"],
+            "task": question,
+            "result": item["result"],
+        }
+        result = spe.run_assistant(
+            spe._step_question(step),
+            use_skills=use_skills,
+            max_retries=args.max_retries,
+            namespace=namespace,
+            refine_skills=False,
+            intermediate_step=True,
+            agent_view=item["view"],
+        )
+        return {**result, "namespace": namespace, "before": before}
+
+    def make_ask(
+        refine: bool, synthesize: bool, supervise: bool = False, domain_agents: bool = False
+    ):
         def ask(question: str, use_skills: bool) -> dict:
             namespace = new_namespace()
             before = set(namespace)
@@ -654,10 +849,27 @@ def main() -> None:
                 refine_skills=refine,
                 synthesize_skills=synthesize,
                 supervise=supervise,
+                domain_agents=domain_agents,
             )
             return {**result, "namespace": namespace, "before": before}
 
         return ask
+
+    def write_skill(item: dict, result: dict) -> dict:
+        # A skill written for this question when its code failed may already be in the
+        # library, though the answer did not call it. A second one would be a duplicate.
+        if result.get("skill_source") in ("synthesized", "refined") and result.get("skill_id"):
+            stored = requests.get(f"{spe.LLM_GATEWAY_URL}/skills", timeout=30).json()
+            status = {s["skill_id"]: s["status"] for s in stored}.get(result["skill_id"])
+            if status in ("validated", "approved"):
+                return {"status": "already written"}
+        question, view = item["question"], None
+        if item.get("role") == STEP:
+            view = item["view"]
+            question = spe._step_question(
+                {"name": "step1", "view": view, "task": question, "result": item["result"]}
+            )
+        return spe.write_skill(question, result, new_namespace(), agent_view=view)
 
     def report_wrong(item: dict, result: dict) -> dict:
         # A fresh namespace, so the wrong answer's variables are not judged again.
@@ -674,7 +886,6 @@ def main() -> None:
         )
         return {**again, "namespace": namespace, "before": before}
 
-    questions = json.loads(Path(args.questions).read_text())
     # The reference answers, computed once with the permit's own user and views.
     with spe.engine.connect() as conn:
         references = {item["id"]: reference_frames(conn, item) for item in questions}
@@ -692,6 +903,10 @@ def main() -> None:
         return where, in_order
 
     out_dir = Path(args.out)
+    health = requests.get(f"{spe.LLM_GATEWAY_URL}/health", timeout=15)
+    health.raise_for_status()
+    every_task = not args.skills_on_failure_only
+    check_setup(out_dir, {**health.json()["models"], "skill_for_every_library_task": every_task})
     rows_path = out_dir / "skill_eval_rows.csv"
     rows = load_rows(rows_path)  # resume: rows from an interrupted run are kept
     done = {(r["arm"], r["question_id"]) for r in rows}
@@ -706,26 +921,41 @@ def main() -> None:
             skill_store.backup_once(args.store_url)
             skill_store.clear(args.store_url)
             print("[build] skill store emptied (earlier skills are in the backup table)")
-        if arm in LIBRARY_ARMS and not started:
+        if arm == "build_steps" and not started:
+            if not skill_store.has_snapshot(args.store_url, BEFORE_STEPS_SNAPSHOT):
+                # A library saved before this arm existed has no step skills in it yet.
+                skill_store.restore(args.store_url, LIBRARY_SNAPSHOT)
+                skill_store.snapshot(args.store_url, BEFORE_STEPS_SNAPSHOT)
+            count = skill_store.restore(args.store_url, BEFORE_STEPS_SNAPSHOT)
+            print(f"[build_steps] skill store reset to the library of build ({count} skills)")
+        elif arm in LIBRARY_ARMS and not started:
             count = skill_store.restore(args.store_url, args.library)
             print(f"[{arm}] skill store reset to the library '{args.library}' ({count} skills)")
         rows += run_arm(
             arm,
             questions,
-            make_ask(
-                ARM_SETTINGS[arm]["refine"],
-                ARM_SETTINGS[arm].get("synthesize", True),
-                ARM_SETTINGS[arm].get("supervise", False),
+            (
+                ask_step
+                if ARM_SETTINGS[arm].get("single_steps")
+                else make_ask(
+                    ARM_SETTINGS[arm]["refine"],
+                    ARM_SETTINGS[arm].get("synthesize", True),
+                    ARM_SETTINGS[arm].get("supervise", False),
+                    ARM_SETTINGS[arm].get("domain_agents", False),
+                )
             ),
             timeout_s=args.timeout,
             rows_path=rows_path,
             done=done,
             judge=judge,
             report_wrong=report_wrong,
+            write_skill=write_skill if every_task and arm in ("build", "build_steps") else None,
         )
-        if arm == "build":
+        if arm in ("build", "build_steps"):
             count = skill_store.snapshot(args.store_url, LIBRARY_SNAPSHOT)
-            print(f"[build] library saved ({count} skills)")
+            if arm == "build":
+                skill_store.snapshot(args.store_url, BEFORE_STEPS_SNAPSHOT)
+            print(f"[{arm}] library saved ({count} skills)")
         skill_store.export(args.store_url, out_dir / f"skills_after_{arm}.json")
     summary = write_summary(rows, out_dir)
     print(json.dumps(summary, indent=2))

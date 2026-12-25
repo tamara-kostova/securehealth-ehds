@@ -17,8 +17,9 @@ when SKILL_REQUIRE_APPROVAL is set). A stored skill is never overwritten: a new 
 with a taken name is stored under a numbered name.
 """
 
+import ast
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from sqlalchemy import text
@@ -26,6 +27,7 @@ from sqlalchemy import text
 from shared.db import engine
 
 from .embeddings import cosine
+from .skill_safety import check_skill_code
 
 # "superseded": a refined version of the skill took its place. The row is kept for the
 # audit trail and is never offered again.
@@ -53,12 +55,15 @@ class Skill:
     # the refinement has proved itself and replaced it.
     parent_id: int | None = None
     superseded_by: int | None = None
+    # Written for a step of a supervised question, and returns patients. It is offered to
+    # such steps only, whose results stay in the SPE until later code aggregates them.
+    returns_patients: bool = False
 
 
 _COLUMNS = (
     "id, name, description, code, trigger_keywords, created_at, use_count, "
     "status, source_provider, embedding, success_count, failure_count, reviewed_by, "
-    "example_call, parent_id, superseded_by"
+    "example_call, parent_id, superseded_by, returns_patients"
 )
 
 
@@ -80,7 +85,141 @@ def _to_skill(row) -> Skill:
         example_call=row.example_call or "",
         parent_id=row.parent_id,
         superseded_by=row.superseded_by,
+        returns_patients=bool(row.returns_patients),
     )
+
+
+# The permit view that holds each domain's records (projection.py builds them). One agent
+# per domain works with one view.
+DOMAIN_VIEWS = {
+    "Condition": "conditions",
+    "Drug": "drugs",
+    "Measurement": "measurements",
+    "Visit": "visits",
+    "Person": "persons",
+}
+
+
+def view_domain(view: str) -> str | None:
+    return next((d for d, v in DOMAIN_VIEWS.items() if v == view), None)
+
+
+# The columns that every event view has under a name of its own. A skill that takes the view
+# and these as arguments works on any of them. `persons` has only the patient column.
+_COUNTERPARTS = {
+    "Condition": {"concept": "condition_concept_id", "date": "condition_start_date"},
+    "Drug": {"concept": "drug_concept_id", "date": "drug_exposure_start_date"},
+    "Measurement": {"concept": "measurement_concept_id", "date": "measurement_date"},
+    "Visit": {"concept": "visit_concept_id", "date": "visit_start_date"},
+    "Person": {},
+}
+# Columns that only one view has: a skill that needs one belongs to that view.
+_ONLY_ONE_VIEW = {"visit_end_date", "gender_concept_id", "year_of_birth"}
+
+
+def _fixed_words(code: str) -> set[str]:
+    """Words in the strings of a function's body. Defaults of its parameters are left
+    out, because a caller can replace them, and so are docstrings."""
+    tree = ast.parse(code)
+    skipped = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            skipped.add(id(node.value))
+        if isinstance(node, ast.arguments):
+            for default in [*node.defaults, *(d for d in node.kw_defaults if d)]:
+                skipped |= {id(n) for n in ast.walk(default)}
+    return {
+        word
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in skipped
+        for word in re.findall(r"\w+", node.value.lower())
+    }
+
+
+def for_domain(skill: Skill, domain: str) -> Skill | None:
+    """The skill as an agent of `domain` may use it, or None when it does not fit.
+
+    A skill of the domain is returned as it is. A general skill, one that takes its view
+    and columns as arguments, fits the other domains too: it comes back with an example
+    call that names this domain's view and columns. Concept IDs in the example are left
+    alone, since the question supplies them.
+    """
+    own = skill_domain(skill)
+    if own == domain:
+        return skill
+    if not own or domain not in _COUNTERPARTS:
+        return None
+    try:
+        fixed = _fixed_words(skill.code)
+        used = {
+            word
+            for node in ast.walk(ast.parse(skill.example_call))
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            for word in re.findall(r"\w+", node.value.lower())
+        }
+    except SyntaxError:
+        return None
+    columns = {c for named in _COUNTERPARTS.values() for c in named.values()} | _ONLY_ONE_VIEW
+    if DOMAIN_VIEWS[own] not in used or fixed & (columns | set(DOMAIN_VIEWS.values())):
+        return None
+    renamed = {DOMAIN_VIEWS[own]: DOMAIN_VIEWS[domain]}
+    for column in used & columns:
+        kind = next((k for k, name in _COUNTERPARTS[own].items() if name == column), None)
+        counterpart = _COUNTERPARTS[domain].get(kind)
+        if counterpart is None:
+            return None
+        renamed[column] = counterpart
+    example = skill.example_call
+    for old, new in renamed.items():
+        example = re.sub(rf"(?<=['\"]){old}(?=['\"])", new, example)
+    return replace(skill, example_call=example)
+
+
+def skill_domain(skill: Skill) -> str:
+    """The domain a skill belongs to: the one whose view it reads, or "" if it reads
+    several or none can be told.
+
+    Skills usually take the view as an argument, so the example call is what names it.
+    The domain is worked out from the code each time and not stored, so it also holds
+    for skills written before there were domains.
+    """
+    found = set()
+    for source in (skill.code, skill.example_call):
+        try:
+            tree = ast.parse(source or "")
+        except SyntaxError:
+            continue
+        descriptions = {
+            id(node.value)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+        }
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and id(node) not in descriptions
+            ):
+                words = set(re.findall(r"\w+", node.value.lower()))
+                found |= {d for d, view in DOMAIN_VIEWS.items() if view in words}
+    return found.pop() if len(found) == 1 else ""
+
+
+def called_functions(text: str, defined: bool = False) -> set[str]:
+    """Names of the functions that code calls by name, or with `defined` those it defines.
+
+    `text` may be a model's reply: its fenced blocks are read then.
+    """
+    blocks = re.findall(r"```(?:python)?\s*\n(.*?)```", text or "", re.DOTALL)
+    try:
+        nodes = list(ast.walk(ast.parse("\n".join(blocks) if blocks else text or "")))
+    except SyntaxError:
+        return set()
+    if defined:
+        return {n.name for n in nodes if isinstance(n, ast.FunctionDef)}
+    return {n.func.id for n in nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
 
 
 def ensure_skills_table() -> None:
@@ -111,6 +250,7 @@ def ensure_skills_table() -> None:
                 "example_call TEXT NOT NULL DEFAULT ''",
                 "parent_id INTEGER",
                 "superseded_by INTEGER",
+                "returns_patients BOOLEAN NOT NULL DEFAULT FALSE",
             ):
                 conn.execute(text(f"ALTER TABLE llm_skills ADD COLUMN IF NOT EXISTS {ddl}"))
     except Exception:
@@ -133,10 +273,11 @@ def store_skill(skill: Skill) -> Skill:
                     text("""
                         INSERT INTO llm_skills
                             (name, description, code, trigger_keywords,
-                             status, source_provider, embedding, example_call, parent_id)
+                             status, source_provider, embedding, example_call, parent_id,
+                             returns_patients)
                         VALUES (:name, :description, :code, :keywords,
                                 :status, :source_provider, :embedding, :example_call,
-                                :parent_id)
+                                :parent_id, :returns_patients)
                         ON CONFLICT (name) DO NOTHING
                         RETURNING id, created_at
                     """),
@@ -150,6 +291,7 @@ def store_skill(skill: Skill) -> Skill:
                         "embedding": skill.embedding,
                         "example_call": skill.example_call,
                         "parent_id": skill.parent_id,
+                        "returns_patients": skill.returns_patients,
                     },
                 ).fetchone()
                 if row:
@@ -218,8 +360,13 @@ def find_matching_skills(
     statuses: tuple[str, ...] = ("validated", "approved"),
     query_embedding: list[float] | None = None,
     min_similarity: float = 0.85,
+    for_step: bool = False,
 ) -> list[Skill]:
-    """Return up to `limit` reusable skills that match the query, best first."""
+    """Return up to `limit` reusable skills that match the query, best first.
+
+    Skills that return patients are left out unless the query is a step of a supervised
+    question (`for_step`).
+    """
     try:
         with engine.connect() as conn:
             rows = conn.execute(
@@ -228,7 +375,8 @@ def find_matching_skills(
             ).fetchall()
     except Exception:
         return []
-    return rank_skills([_to_skill(r) for r in rows], query, query_embedding, min_similarity, limit)
+    skills = [s for s in map(_to_skill, rows) if for_step or not s.returns_patients]
+    return rank_skills(skills, query, query_embedding, min_similarity, limit)
 
 
 def list_skills(status: str | None = None) -> list[Skill]:
@@ -286,31 +434,44 @@ def next_status_after_run(current: str, ok: bool) -> str:
     return current
 
 
-def record_outcome(skill_id: int, ok: bool, called: bool = True) -> Skill | None:
+def record_outcome(
+    skill_id: int, ok: bool, called: bool = True, returns_patients: bool | None = None
+) -> Skill | None:
     """Record that code using this skill ran (ok) or failed in an SPE.
 
     With `called` false, the code that ran never called the skill: the primary model was
     given it and wrote its own code. That says nothing about the skill, so nothing
     changes, whether the code worked or not.
+
+    `returns_patients` says whether the skill was seen to return patients (None: not
+    seen). True always sets the mark. False clears it only for a candidate, at its first
+    test, and only if the code also passes the check that every other skill passes. After
+    that a report can only narrow who is offered the skill.
     """
     skill = get_skill(skill_id)
     if skill is None or not called:
         return skill
     new_status = next_status_after_run(skill.status, ok)
+    marked = skill.returns_patients
+    if returns_patients:
+        marked = True
+    elif returns_patients is False and skill.status == "candidate":
+        marked = marked and bool(check_skill_code(skill.code))
     counter = "success_count" if ok else "failure_count"
     try:
         with engine.begin() as conn:
             conn.execute(
                 text(
-                    f"UPDATE llm_skills SET {counter} = {counter} + 1, status = :status "
-                    "WHERE id = :id"
+                    f"UPDATE llm_skills SET {counter} = {counter} + 1, status = :status, "
+                    "returns_patients = :patients WHERE id = :id"
                 ),
-                {"status": new_status, "id": skill_id},
+                {"status": new_status, "id": skill_id, "patients": marked},
             )
     except Exception:
         return None
     promoted = skill.status == "candidate" and new_status == "validated"
     skill.status = new_status
+    skill.returns_patients = marked
     if ok:
         skill.success_count += 1
     else:

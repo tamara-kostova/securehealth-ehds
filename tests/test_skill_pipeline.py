@@ -304,7 +304,7 @@ def test_feedback_validates_a_candidate():
         resp = client.post("/skills/7/feedback", json={"ok": True, "permit_id": "p-001"})
 
     assert resp.status_code == 200
-    mock_record.assert_called_once_with(7, True, True)
+    mock_record.assert_called_once_with(7, True, True, None)
     assert resp.json()["status"] == "validated"
     assert mock_log.call_args.args[0] == "llm.skill_feedback"
 
@@ -468,6 +468,7 @@ def test_run_assistant_sends_the_error_back_and_retries(spe):
                 "error": None,
                 "called": True,
                 "validation": False,
+                "returns_patients": None,
                 "permit_id": spe.PERMIT_ID,
                 "user_id": spe.PERMIT_ID,
             },

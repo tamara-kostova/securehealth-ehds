@@ -181,7 +181,9 @@ def _frames_from(value) -> list[pd.DataFrame]:
             pd.DataFrame([list(value.values())]),
             pd.DataFrame({"key": list(value.keys()), "value": list(value.values())}),
         ]
-    if isinstance(value, (list, tuple)) and all(not hasattr(v, "__len__") for v in value):
+    if isinstance(value, (list, tuple, set)) and all(
+        isinstance(v, str) or not hasattr(v, "__len__") for v in value
+    ):
         return [pd.DataFrame({"value": list(value)})]
     if normalize(value) is not None and not callable(value) and not hasattr(value, "__dict__"):
         return [pd.DataFrame({"value": [value]})]

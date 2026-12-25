@@ -179,18 +179,41 @@ def test_rows_from_before_the_correctness_check_still_load(tmp_path):
     assert "correct" in FIELDS
 
 
+def test_what_a_refused_attempt_left_behind_is_not_the_answer():
+    seen = []
+
+    def ask(question, use_skills):
+        print("330")  # printed by an attempt that was then refused
+        return {
+            "ok": True,
+            "attempts": 2,
+            "printed": "0\n",
+            "answer_names": ["result"],
+            "before": {"engine"},
+            "namespace": {"engine": None, "refused": 330, "result": 0},
+        }
+
+    run_arm(
+        "no_skills",
+        [{"id": "q1", "question": "a"}],
+        ask,
+        judge=lambda item, result, stdout: seen.append((stdout, set(result["namespace"]))) or "",
+    )
+    assert seen == [("0\n", {"engine", "result"})]
+
+
 def test_the_question_bank_is_families_of_library_reworded_and_transfer():
     from evaluation.reference_pandas import FAMILIES
 
     questions = json.loads(Path("evaluation/questions.json").read_text())
-    assert len({q["id"] for q in questions}) == len(questions) == 72
+    assert len({q["id"] for q in questions}) == len(questions) == 108
     by_family = {}
     for item in questions:
         sqls = item["reference_sql"]
         sqls = [sqls] if isinstance(sqls, str) else sqls
         assert sqls and all(sql.lstrip().upper().startswith("SELECT") for sql in sqls)
         by_family.setdefault(item["family"], []).append((item["role"], item["variant"]))
-    assert len(by_family) == 24
+    assert len(by_family) == 36
     for family, members in by_family.items():
         assert sorted(members) == [
             ("heldout", "reworded"),
@@ -313,6 +336,13 @@ def test_the_generated_code_is_recorded_for_a_hand_check(tmp_path):
     assert entry["code"] == "total = 7"
     assert set(entry["answer"]) == {"df", "total"}
     assert entry["printed"] == "7\n"
+
+
+def test_a_list_or_set_of_patients_is_compared_as_one_column():
+    reference = pd.DataFrame({"pseudo_id": ["a", "b", "c"]})
+    assert judge([reference], {"step1": ["c", "a", "b"]}, set(), "") == "variable"
+    assert judge([reference], {"step1": {"a", "b", "c"}}, set(), "") == "variable"
+    assert judge([reference], {"step1": ["a", "b"]}, set(), "") == ""
 
 
 def test_answers_inside_a_dictionary_are_found():

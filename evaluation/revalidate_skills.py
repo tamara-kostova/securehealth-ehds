@@ -54,7 +54,8 @@ def main() -> None:
     from apps.llm_gateway.skill_safety import check_skill_code, is_safe_example_call
 
     def run_example(skill: dict) -> str | None:
-        if check_skill_code(skill["code"]):
+        patients = bool(skill.get("returns_patients"))  # absent in older snapshots
+        if check_skill_code(skill["code"], returns_patients=patients):
             return "the static safety check fails"
         name = skill["code"].split("def ", 1)[1].split("(", 1)[0].strip()
         if not is_safe_example_call(skill["example_call"], name):
@@ -62,7 +63,7 @@ def main() -> None:
         namespace = {"engine": spe.engine, "pd": pd, "text": text}
         with contextlib.redirect_stdout(io.StringIO()):
             return spe.execute_code(skill["code"], namespace) or spe.execute_code(
-                skill["example_call"], namespace
+                skill["example_call"], namespace, allow_patient_level=patients
             )
 
     skills = skill_store.read_snapshot(args.store_url, args.source)

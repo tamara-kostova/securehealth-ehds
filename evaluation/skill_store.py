@@ -29,6 +29,11 @@ def _exists(conn, table: str) -> bool:
     return conn.execute(text("SELECT to_regclass(:t)"), {"t": table}).scalar() is not None
 
 
+def has_snapshot(url: str, name: str) -> bool:
+    with create_engine(url).connect() as conn:
+        return _exists(conn, _snapshot_table(name))
+
+
 def backup_once(url: str) -> bool:
     """Copy the current store to the backup table, unless a backup already exists."""
     with create_engine(url).begin() as conn:
@@ -102,7 +107,8 @@ def export(url: str | None, path: Path) -> None:
         rows = conn.execute(
             text(
                 "SELECT id, name, status, description, code, example_call, use_count, "
-                "success_count, failure_count, parent_id, superseded_by, source_provider "
+                "success_count, failure_count, parent_id, superseded_by, source_provider, "
+                "returns_patients "
                 "FROM llm_skills ORDER BY id"
             )
         ).mappings()

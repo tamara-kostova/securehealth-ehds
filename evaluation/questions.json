@@ -598,5 +598,293 @@
   "variant": "transfer",
   "question": "Count visits per calendar month (1 to 12) of visit_start_date, combining all years.",
   "reference_sql": "SELECT EXTRACT(MONTH FROM visit_start_date)::int AS month, COUNT(*) AS n FROM visits GROUP BY 1"
+ },
+ {
+  "id": "f25a",
+  "family": "patients_with_measurement",
+  "role": "library",
+  "variant": "seed",
+  "question": "How many distinct patients have a record of measurement concept 3000963 (hemoglobin)?",
+  "reference_sql": "SELECT COUNT(DISTINCT pseudo_id) AS n FROM measurements WHERE measurement_concept_id = 3000963"
+ },
+ {
+  "id": "f25b",
+  "family": "patients_with_measurement",
+  "role": "heldout",
+  "variant": "reworded",
+  "question": "Count the patients whose hemoglobin (measurement concept 3000963) was measured at least once.",
+  "reference_sql": "SELECT COUNT(DISTINCT pseudo_id) AS n FROM measurements WHERE measurement_concept_id = 3000963"
+ },
+ {
+  "id": "f25c",
+  "family": "patients_with_measurement",
+  "role": "heldout",
+  "variant": "transfer",
+  "question": "How many distinct patients were exposed to drug concept 1127433?",
+  "reference_sql": "SELECT COUNT(DISTINCT pseudo_id) AS n FROM drugs WHERE drug_concept_id = 1127433"
+ },
+ {
+  "id": "f26a",
+  "family": "one_concept_per_year",
+  "role": "library",
+  "variant": "seed",
+  "question": "How many records of measurement concept 3025315 (body weight) are there per year of measurement_date?",
+  "reference_sql": "SELECT EXTRACT(YEAR FROM measurement_date) AS year, COUNT(*) AS n FROM measurements WHERE measurement_concept_id = 3025315 GROUP BY 1"
+ },
+ {
+  "id": "f26b",
+  "family": "one_concept_per_year",
+  "role": "heldout",
+  "variant": "reworded",
+  "question": "For each calendar year, give the number of body weight measurements (measurement concept 3025315).",
+  "reference_sql": "SELECT EXTRACT(YEAR FROM measurement_date) AS year, COUNT(*) AS n FROM measurements WHERE measurement_concept_id = 3025315 GROUP BY 1"
+ },
+ {
+  "id": "f26c",
+  "family": "one_concept_per_year",
+  "role": "heldout",
+  "variant": "transfer",
+  "question": "How many records of condition concept 4251306 (stress) started in each year?",
+  "reference_sql": "SELECT EXTRACT(YEAR FROM condition_start_date) AS year, COUNT(*) AS n FROM conditions WHERE condition_concept_id = 4251306 GROUP BY 1"
+ },
+ {
+  "id": "f27a",
+  "family": "patients_with_many_concepts",
+  "role": "library",
+  "variant": "seed",
+  "question": "How many patients have 40 or more distinct measurement concepts?",
+  "reference_sql": "SELECT COUNT(*) AS n FROM (SELECT pseudo_id FROM measurements GROUP BY 1 HAVING COUNT(DISTINCT measurement_concept_id) >= 40) t"
+ },
+ {
+  "id": "f27b",
+  "family": "patients_with_many_concepts",
+  "role": "heldout",
+  "variant": "reworded",
+  "question": "Count the patients for whom at least forty different measurement concept IDs are recorded.",
+  "reference_sql": "SELECT COUNT(*) AS n FROM (SELECT pseudo_id FROM measurements GROUP BY 1 HAVING COUNT(DISTINCT measurement_concept_id) >= 40) t"
+ },
+ {
+  "id": "f27c",
+  "family": "patients_with_many_concepts",
+  "role": "heldout",
+  "variant": "transfer",
+  "question": "How many patients have 10 or more distinct drug concepts?",
+  "reference_sql": "SELECT COUNT(*) AS n FROM (SELECT pseudo_id FROM drugs GROUP BY 1 HAVING COUNT(DISTINCT drug_concept_id) >= 10) t"
+ },
+ {
+  "id": "f28a",
+  "family": "mean_distinct_dates_per_patient",
+  "role": "library",
+  "variant": "seed",
+  "question": "On how many different dates was a patient measured, on average, among patients with a measurement?",
+  "reference_sql": "SELECT AVG(d) AS mean_dates FROM (SELECT COUNT(DISTINCT measurement_date) AS d FROM measurements GROUP BY pseudo_id) t"
+ },
+ {
+  "id": "f28b",
+  "family": "mean_distinct_dates_per_patient",
+  "role": "heldout",
+  "variant": "reworded",
+  "question": "Among patients with measurements, what is the mean number of distinct measurement_date values per patient?",
+  "reference_sql": "SELECT AVG(d) AS mean_dates FROM (SELECT COUNT(DISTINCT measurement_date) AS d FROM measurements GROUP BY pseudo_id) t"
+ },
+ {
+  "id": "f28c",
+  "family": "mean_distinct_dates_per_patient",
+  "role": "heldout",
+  "variant": "transfer",
+  "question": "On how many different dates did a drug exposure start, on average, among patients with a drug exposure?",
+  "reference_sql": "SELECT AVG(d) AS mean_dates FROM (SELECT COUNT(DISTINCT drug_exposure_start_date) AS d FROM drugs GROUP BY pseudo_id) t"
+ },
+ {
+  "id": "f29a",
+  "family": "records_in_one_year",
+  "role": "library",
+  "variant": "seed",
+  "question": "How many measurement records are dated in the year 2020?",
+  "reference_sql": "SELECT COUNT(*) AS n FROM measurements WHERE measurement_date >= '2020-01-01' AND measurement_date < '2021-01-01'"
+ },
+ {
+  "id": "f29b",
+  "family": "records_in_one_year",
+  "role": "heldout",
+  "variant": "reworded",
+  "question": "Count the rows of the measurements view whose measurement_date falls in 2020.",
+  "reference_sql": "SELECT COUNT(*) AS n FROM measurements WHERE measurement_date >= '2020-01-01' AND measurement_date < '2021-01-01'"
+ },
+ {
+  "id": "f29c",
+  "family": "records_in_one_year",
+  "role": "heldout",
+  "variant": "transfer",
+  "question": "How many visits started in the year 2020?",
+  "reference_sql": "SELECT COUNT(*) AS n FROM visits WHERE visit_start_date >= '2020-01-01' AND visit_start_date < '2021-01-01'"
+ },
+ {
+  "id": "f30a",
+  "family": "mean_length_of_stay",
+  "role": "library",
+  "variant": "seed",
+  "question": "What is the average length of an inpatient visit (visit concept 9201) in days, taking length as visit_end_date minus visit_start_date?",
+  "reference_sql": "SELECT AVG(visit_end_date - visit_start_date) AS mean_days FROM visits WHERE visit_concept_id = 9201"
+ },
+ {
+  "id": "f30b",
+  "family": "mean_length_of_stay",
+  "role": "heldout",
+  "variant": "reworded",
+  "question": "Taking length as visit_end_date minus visit_start_date, how many days does a visit with visit_concept_id 9201 last on average?",
+  "reference_sql": "SELECT AVG(visit_end_date - visit_start_date) AS mean_days FROM visits WHERE visit_concept_id = 9201"
+ },
+ {
+  "id": "f30c",
+  "family": "mean_length_of_stay",
+  "role": "heldout",
+  "variant": "transfer",
+  "question": "What is the average length in days (visit_end_date minus visit_start_date) of visits of type 42898160?",
+  "reference_sql": "SELECT AVG(visit_end_date - visit_start_date) AS mean_days FROM visits WHERE visit_concept_id = 42898160"
+ },
+ {
+  "id": "f31a",
+  "family": "long_stays",
+  "role": "library",
+  "variant": "seed",
+  "question": "How many inpatient visits (visit concept 9201) lasted more than 7 days (visit_end_date minus visit_start_date)?",
+  "reference_sql": "SELECT COUNT(*) AS n FROM visits WHERE visit_concept_id = 9201 AND visit_end_date - visit_start_date > 7"
+ },
+ {
+  "id": "f31b",
+  "family": "long_stays",
+  "role": "heldout",
+  "variant": "reworded",
+  "question": "Count the visits with visit_concept_id 9201 whose visit_end_date is more than 7 days after visit_start_date.",
+  "reference_sql": "SELECT COUNT(*) AS n FROM visits WHERE visit_concept_id = 9201 AND visit_end_date - visit_start_date > 7"
+ },
+ {
+  "id": "f31c",
+  "family": "long_stays",
+  "role": "heldout",
+  "variant": "transfer",
+  "question": "How many patients had at least one visit of type 42898160 that lasted more than 14 days (visit_end_date minus visit_start_date)?",
+  "reference_sql": "SELECT COUNT(DISTINCT pseudo_id) AS n FROM visits WHERE visit_concept_id = 42898160 AND visit_end_date - visit_start_date > 14"
+ },
+ {
+  "id": "f32a",
+  "family": "patients_with_repeat_visits",
+  "role": "library",
+  "variant": "seed",
+  "question": "How many patients had two or more inpatient visits (visit concept 9201)?",
+  "reference_sql": "SELECT COUNT(*) AS n FROM (SELECT pseudo_id FROM visits WHERE visit_concept_id = 9201 GROUP BY 1 HAVING COUNT(*) >= 2) t"
+ },
+ {
+  "id": "f32b",
+  "family": "patients_with_repeat_visits",
+  "role": "heldout",
+  "variant": "reworded",
+  "question": "Count the patients who have at least 2 visits with visit_concept_id 9201.",
+  "reference_sql": "SELECT COUNT(*) AS n FROM (SELECT pseudo_id FROM visits WHERE visit_concept_id = 9201 GROUP BY 1 HAVING COUNT(*) >= 2) t"
+ },
+ {
+  "id": "f32c",
+  "family": "patients_with_repeat_visits",
+  "role": "heldout",
+  "variant": "transfer",
+  "question": "How many patients had three or more emergency room visits (visit concept 9203)?",
+  "reference_sql": "SELECT COUNT(*) AS n FROM (SELECT pseudo_id FROM visits WHERE visit_concept_id = 9203 GROUP BY 1 HAVING COUNT(*) >= 3) t"
+ },
+ {
+  "id": "f33a",
+  "family": "first_events_per_year",
+  "role": "library",
+  "variant": "seed",
+  "question": "For each year, how many patients had their first visit in that year?",
+  "reference_sql": "SELECT EXTRACT(YEAR FROM first_date) AS year, COUNT(*) AS n FROM (SELECT MIN(visit_start_date) AS first_date FROM visits GROUP BY pseudo_id) t GROUP BY 1"
+ },
+ {
+  "id": "f33b",
+  "family": "first_events_per_year",
+  "role": "heldout",
+  "variant": "reworded",
+  "question": "Group the patients by the calendar year of their earliest visit_start_date and count each group.",
+  "reference_sql": "SELECT EXTRACT(YEAR FROM first_date) AS year, COUNT(*) AS n FROM (SELECT MIN(visit_start_date) AS first_date FROM visits GROUP BY pseudo_id) t GROUP BY 1"
+ },
+ {
+  "id": "f33c",
+  "family": "first_events_per_year",
+  "role": "heldout",
+  "variant": "transfer",
+  "question": "For each year, how many patients had their first drug exposure in that year?",
+  "reference_sql": "SELECT EXTRACT(YEAR FROM first_date) AS year, COUNT(*) AS n FROM (SELECT MIN(drug_exposure_start_date) AS first_date FROM drugs GROUP BY pseudo_id) t GROUP BY 1"
+ },
+ {
+  "id": "f34a",
+  "family": "mean_birth_year_by_sex",
+  "role": "library",
+  "variant": "seed",
+  "question": "What is the average year_of_birth of the patients of each sex (gender_concept_id)?",
+  "reference_sql": "SELECT gender_concept_id, AVG(year_of_birth) AS mean_year FROM persons GROUP BY 1"
+ },
+ {
+  "id": "f34b",
+  "family": "mean_birth_year_by_sex",
+  "role": "heldout",
+  "variant": "reworded",
+  "question": "For every gender_concept_id in the persons view, give the mean year of birth.",
+  "reference_sql": "SELECT gender_concept_id, AVG(year_of_birth) AS mean_year FROM persons GROUP BY 1"
+ },
+ {
+  "id": "f34c",
+  "family": "mean_birth_year_by_sex",
+  "role": "heldout",
+  "variant": "transfer",
+  "question": "What is the average year_of_birth per sex (gender_concept_id) of the patients with at least one measurement?",
+  "reference_sql": "SELECT gender_concept_id, AVG(year_of_birth) AS mean_year FROM persons WHERE pseudo_id IN (SELECT pseudo_id FROM measurements) GROUP BY 1"
+ },
+ {
+  "id": "f35a",
+  "family": "patients_born_in_range",
+  "role": "library",
+  "variant": "seed",
+  "question": "How many patients were born from 1950 to 1969 (both years included)?",
+  "reference_sql": "SELECT COUNT(*) AS n FROM persons WHERE year_of_birth BETWEEN 1950 AND 1969"
+ },
+ {
+  "id": "f35b",
+  "family": "patients_born_in_range",
+  "role": "heldout",
+  "variant": "reworded",
+  "question": "Count the patients in the persons view whose year_of_birth is at least 1950 and at most 1969.",
+  "reference_sql": "SELECT COUNT(*) AS n FROM persons WHERE year_of_birth BETWEEN 1950 AND 1969"
+ },
+ {
+  "id": "f35c",
+  "family": "patients_born_in_range",
+  "role": "heldout",
+  "variant": "transfer",
+  "question": "How many women (gender_concept_id 8532) were born in 1990 or later?",
+  "reference_sql": "SELECT COUNT(*) AS n FROM persons WHERE gender_concept_id = 8532 AND year_of_birth >= 1990"
+ },
+ {
+  "id": "f36a",
+  "family": "sex_by_birth_decade",
+  "role": "library",
+  "variant": "seed",
+  "question": "Count patients per sex (gender_concept_id) and decade of birth, labelling each decade by its first year (for example 1950).",
+  "reference_sql": "SELECT gender_concept_id, (year_of_birth / 10) * 10 AS decade, COUNT(*) AS n FROM persons GROUP BY 1, 2"
+ },
+ {
+  "id": "f36b",
+  "family": "sex_by_birth_decade",
+  "role": "heldout",
+  "variant": "reworded",
+  "question": "How many patients are there for every combination of gender_concept_id and birth decade? Label a decade by its first year, such as 1950.",
+  "reference_sql": "SELECT gender_concept_id, (year_of_birth / 10) * 10 AS decade, COUNT(*) AS n FROM persons GROUP BY 1, 2"
+ },
+ {
+  "id": "f36c",
+  "family": "sex_by_birth_decade",
+  "role": "heldout",
+  "variant": "transfer",
+  "question": "Count the patients with at least one inpatient visit (visit concept 9201) per sex (gender_concept_id) and decade of birth, labelling each decade by its first year (for example 1950).",
+  "reference_sql": "SELECT gender_concept_id, (year_of_birth / 10) * 10 AS decade, COUNT(*) AS n FROM persons WHERE pseudo_id IN (SELECT pseudo_id FROM visits WHERE visit_concept_id = 9201) GROUP BY 1, 2"
  }
 ]
